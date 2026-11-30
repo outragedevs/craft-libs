@@ -134,8 +134,12 @@ fn show_glyph<'a>(
     // PdfCraft patch: only mode 3 has any effect on text in a Type 3 font (ISO 32000-1
     // 9.3.6). Stroking ran the glyph procedure a second time, so `2 Tr` made bitmap fonts
     // look bold, and the clip modes have no outline to clip with.
+    // mPDF patch: in mode 7 the text "shall not be rendered" either (ISO 32000-2 9.3.6); `7 Tr`
+    // painted the glyphs in the fill colour. It is still reported as clipping text, and
+    // `clip_glyph` keeps it from shaping or emptying the clip at `ET`.
     let render_mode = match (glyph, ctx.get().text_state.render_mode, pass) {
         (Glyph::Type3(_), TextRenderingMode::Invisible, _) => TextRenderingMode::Invisible,
+        (Glyph::Type3(_), TextRenderingMode::Clip, _) => TextRenderingMode::Clip,
         (Glyph::Type3(_), _, _) => TextRenderingMode::Fill,
         (_, TextRenderingMode::FillAndStrokeAndClip, TextPass::Fill) => TextRenderingMode::FillAndClip,
         (_, _, TextPass::Fill) => TextRenderingMode::Fill,

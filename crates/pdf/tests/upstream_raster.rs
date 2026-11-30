@@ -188,11 +188,60 @@ trailer << /Root 1 0 R >>
     for glyph in ["1 0 0 0 1 1 d1 0.12 0.12 0.71 0.71 re f", "1 0 d0 0.12 0.12 0.71 0.71 re f"] {
         let filled = render(glyph, 0);
         assert!(filled.as_chunks::<4>().0.iter().any(|p| p[0] < 128), "{glyph}: the glyph paints");
-        for mode in [1, 2, 4, 5, 6, 7] {
+        for mode in [1, 2, 4, 5, 6] {
             assert!(render(glyph, mode) == filled, "{glyph}: {mode} Tr draws as 0 Tr");
         }
-        assert!(render(glyph, 3).as_chunks::<4>().0.iter().all(|p| p[..3] == [255, 255, 255]), "{glyph}: 3 Tr hides the glyph");
+        for mode in [3, 7] {
+            assert!(render(glyph, mode).as_chunks::<4>().0.iter().all(|p| p[..3] == [255, 255, 255]), "{glyph}: {mode} Tr hides the glyph");
+        }
     }
+}
+
+/// mPDF patch, after PdfCraft's `type3_text_clip` tests: Type 3 text under `7 Tr` is not
+/// rendered and adds nothing to the clipping path (ISO 32000-2 §9.3.6), so alone it leaves no
+/// clip at `ET`, and beside an outline glyph only that glyph shapes the clip.
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn clip_only_type3_text_paints_nothing_and_shapes_no_clip() {
+    // `A` is a square of the Type 3 font: at 20 pt from (10, 40) it covers x 12..28, y 40..56.
+    let page = |content: &str| {
+        let glyph = "1000 0 100 0 900 800 d1 100 0 800 800 re f";
+        let pdf = format!(
+            "%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R
+  /Resources << /Font << /T3 5 0 R /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >> endobj
+4 0 obj << /Length {} >> stream
+{content}
+endstream endobj
+5 0 obj << /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /FirstChar 65 /LastChar 65
+  /Widths [1000] /Encoding << /Differences [65 /a] >> /CharProcs << /a 6 0 R >> >> endobj
+6 0 obj << /Length {} >> stream
+{glyph}
+endstream endobj
+trailer << /Root 1 0 R >>
+%%EOF",
+            content.len(),
+            glyph.len()
+        );
+        render(pdf.as_bytes())
+    };
+    // Page coordinates, y up.
+    let at = |p: &Pixels, x: u32, y: u32| pixel(p, x, 99 - y)[..3].to_vec();
+    let (red, white) = (vec![255, 0, 0], vec![255, 255, 255]);
+
+    // The red fill stops at x 20, inside the square: a painted glyph would show past it.
+    let alone = page("BT 7 Tr /T3 20 Tf 10 40 Td (A) Tj ET 1 0 0 rg 0 0 20 100 re f");
+    assert_eq!(at(&alone, 5, 5), red, "no clip: the fill covers its whole box");
+    assert_eq!(at(&alone, 15, 48), red, "the fill over the square");
+    assert_eq!(at(&alone, 24, 48), white, "the square past the fill is not rendered");
+
+    // `I` in Helvetica at 40 pt from (60, 10): its stem covers (65, 20).
+    let shared = page("BT 7 Tr /F1 40 Tf 60 10 Td (I) Tj /T3 20 Tf -50 30 Td (A) Tj ET 1 0 0 rg 0 0 100 100 re f");
+    assert_eq!(at(&shared, 65, 20), red, "inside the outline glyph's clip");
+    assert_eq!(at(&shared, 20, 48), white, "the Type 3 square neither clips nor paints");
+    assert_eq!(at(&shared, 5, 5), white, "outside the clip");
 }
 
 // Fixed zlib streams encode the two known rows in each case. These values are

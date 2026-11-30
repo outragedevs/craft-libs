@@ -480,3 +480,12 @@ SIMD-capable decoders. `craft-pdf/read` depends on it with `default-features = f
 features = ["std"]`, so the feature stays off; a review of the resolved graph should keep it
 that way. The CI check for that resolved feature set is a CI change under AGENTS.md rule 11 and
 is proposed separately rather than in a fix pull request.
+
+## mPDF patches
+
+Local changes of the mPDF fork (branch `mpdf/render-fixes`), carried over from the reader mPDF
+0.21.1 vendored and not proposed upstream. Code comments label them `mPDF patch`.
+
+| Files | Change |
+|---|---|
+| hayro-interpret `interpret/text.rs` | Type 3 text under `7 Tr` is not rendered (ISO 32000-2 §9.3.6): it reaches the device as `GlyphDrawMode::Clip` and still shapes no clip at `ET`. Modes 3 and 7 now both draw nothing; the other modes still paint the glyph once. Tests: `text_rendering_modes_other_than_invisible_draw_type3_glyphs_as_filled` (its `7 Tr` case moved from "as filled" to "hidden") and `clip_only_type3_text_paints_nothing_and_shapes_no_clip` in `crates/pdf/tests/upstream_raster.rs` |
