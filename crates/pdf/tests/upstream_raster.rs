@@ -244,6 +244,44 @@ trailer << /Root 1 0 R >>
     assert_eq!(at(&shared, 5, 5), white, "outside the clip");
 }
 
+/// mPDF patch, after PdfCraft's `text_rendering_modes_2_and_6_knock_out_fill_under_stroke`: the
+/// fill and stroke of text in modes 2 and 6 are one knockout group (ISO 32000-2 §11.7.4.4), so a
+/// half-transparent stroke replaces the fill under its inner half instead of mixing with it.
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn fill_and_stroke_text_knocks_out_the_fill_under_the_stroke() {
+    let page = |content: &str| {
+        let pdf = format!(
+            "%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceRGB >> /Contents 4 0 R
+  /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> >> /ExtGState << /GS50 << /ca 0.5 /CA 0.5 >> >> >> >> endobj
+4 0 obj << /Length {} >> stream
+{content}
+endstream endobj
+trailer << /Root 1 0 R >>
+%%EOF",
+            content.len()
+        );
+        render(pdf.as_bytes())
+    };
+    for mode in [2, 6] {
+        // Half red fill and half blue stroke, each over white, keep green at 128. The inner half
+        // of a stroke composited over the fill would be [128, 64, 191].
+        let p = page(&format!("q /GS50 gs 1 0 0 rg 0 0 1 RG 12 w BT /F1 120 Tf 30 50 Td {mode} Tr (I) Tj ET Q"));
+        let pixels = p.rgba.as_chunks::<4>().0;
+        let mixed = pixels.iter().filter(|px| px[1] < 126).count();
+        assert_eq!(mixed, 0, "{mode} Tr: the stroke composited over the fill");
+        let stroke = pixels.iter().filter(|px| px[2] >= 253 && px[0] <= 130).count();
+        let fill = pixels.iter().filter(|px| px[0] >= 253 && px[2] <= 130).count();
+        assert!(stroke > 200 && fill > 100, "{mode} Tr paints both: {stroke} stroke and {fill} fill pixels");
+    }
+    // Mode 6 still clips what follows `ET` to the glyph.
+    let clipped = page("q /GS50 gs 1 0 0 rg 0 0 1 RG 12 w BT /F1 120 Tf 30 50 Td 6 Tr (I) Tj ET /GS50 gs 0 1 0 rg 0 0 200 200 re f Q");
+    assert_eq!(pixel(&clipped, 10, 189)[..3], [255, 255, 255], "outside the 6 Tr glyph's clip");
+}
+
 // Fixed zlib streams encode the two known rows in each case. These values are
 // independent of the decoder and preserve packed row padding in 1/2/4-bit RGB.
 #[cfg_attr(not(target_arch = "wasm32"), test)]
