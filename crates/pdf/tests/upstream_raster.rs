@@ -282,6 +282,49 @@ trailer << /Root 1 0 R >>
     assert_eq!(pixel(&clipped, 10, 189)[..3], [255, 255, 255], "outside the 6 Tr glyph's clip");
 }
 
+/// mPDF patch, after PdfCraft's `nested_ocg_uses_page_origin_and_own_dictionary_boundaries`: a
+/// form without `/Resources` reads named properties from the page (ISO 32000-2 §7.8.3 and
+/// Table 93), not from a calling form that has its own, and a form's own dictionary shadows
+/// the page's. `/O` is a hidden layer on the page and a visible one in the calling form.
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn nested_form_without_resources_reads_properties_from_the_page() {
+    let inner_body = "/OC /O BDC 1 0 0 rg 10 100 20 20 re f EMC 0 0 1 rg 50 100 20 20 re f";
+    for (inner, visible) in [
+        ("", false),
+        ("/Resources << /Properties << /O 8 0 R >> >>", true),
+        ("/Resources << >>", true),
+        ("/Resources << /Properties << /Other 7 0 R >> >>", true),
+    ] {
+        let pdf = format!(
+            "%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R 8 0 R] /D << /OFF [7 0 R] >> >> >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R
+  /Resources << /XObject << /Fm 5 0 R >> /Properties << /O 7 0 R >> >> >> endobj
+4 0 obj << /Length 6 >> stream
+/Fm Do
+endstream endobj
+5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200]
+  /Resources << /XObject << /Inner 6 0 R >> /Properties << /O 8 0 R >> >> /Length 9 >> stream
+/Inner Do
+endstream endobj
+6 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200] {inner} /Length {} >> stream
+{inner_body}
+endstream endobj
+7 0 obj << /Type /OCG /Name (PageOff) >> endobj
+8 0 obj << /Type /OCG /Name (FormOn) >> endobj
+trailer << /Root 1 0 R >>
+%%EOF",
+            inner_body.len()
+        );
+        let p = render(pdf.as_bytes());
+        assert_eq!(pixel(&p, 60, 90)[..3], [0, 0, 255], "{inner:?}: the unmarked square is drawn");
+        let marked = if visible { [255, 0, 0] } else { [255, 255, 255] };
+        assert_eq!(pixel(&p, 20, 90)[..3], marked, "{inner:?}: the square marked /O");
+    }
+}
+
 // Fixed zlib streams encode the two known rows in each case. These values are
 // independent of the decoder and preserve packed row padding in 1/2/4-bit RGB.
 #[cfg_attr(not(target_arch = "wasm32"), test)]

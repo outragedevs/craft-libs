@@ -509,6 +509,8 @@ impl<'a> Page<'a> {
             dict.get::<Dict<'_>>(RESOURCES),
             resources,
         );
+        // mPDF patch: the page's effective properties are the origin its forms fall back to.
+        let resources = Resources { page_properties: resources.properties.clone(), ..resources };
 
         Some(Self {
             inner: dict.clone(),
@@ -778,7 +780,8 @@ impl<'a> Resources<'a> {
     /// so indirect resources keep the document's cross-references and decode limits.
     pub fn from_scope(resources: Option<Dict<'a>>, parent: Self) -> Self {
         match resources {
-            Some(resources) => Self::new(resources, None, &parent.ctx),
+            // mPDF patch: the page origin of named properties outlives a replaced scope.
+            Some(resources) => Self { page_properties: parent.page_properties, ..Self::new(resources, None, &parent.ctx) },
             None => parent,
         }
     }
@@ -800,13 +803,16 @@ impl<'a> Resources<'a> {
     }
 
     /// Create form resources, using page Properties only when Resources is absent.
-    /// Other resource categories retain their existing parent-chain lookup.
+    /// Other resource categories follow `from_scope`.
     // PdfCraft patch: ISO 32000-2, 7.8.3 and Table 93 require the page origin.
+    // mPDF patch: built on `from_scope`, so only the properties of a resource-less form differ
+    // from the caller's: they are the page's, whatever form the caller is.
     pub fn for_form(resources: Option<Dict<'a>>, parent: Self) -> Self {
-        let properties =
-            resources.as_ref().map_or_else(|| parent.page_properties.clone(), |dict| dict.get::<Dict<'_>>(PROPERTIES).unwrap_or_default());
-        let mut result = Self::from_parent(resources.unwrap_or_default(), parent);
-        result.properties = properties;
+        let inherits = resources.is_none();
+        let mut result = Self::from_scope(resources, parent);
+        if inherits {
+            result.properties = result.page_properties.clone();
+        }
         result
     }
 
