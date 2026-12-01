@@ -207,6 +207,85 @@ fn other_pages_and_the_more_pages_warning_match() {
     assert!(matches!(TiffBands::open(&bytes, Some(9), &Limits::banded()), Err(CodecError::InvalidImage(_))));
 }
 
+/// The image `TiffBands::open_listed` decodes, assembled from its groups.
+fn listed(bytes: &[u8], info: &TiffInfo, page: usize) -> Result<Image, CodecError> {
+    let mut t = TiffBands::open_listed(bytes, info, page, &Limits::banded())?;
+    let (w, h) = t.dimensions();
+    let mut out = Image::new(w, h, t.layout(), t.sample_type())?;
+    let row = w as usize * t.layout().channels() * t.sample_type().bytes();
+    t.decode(|_, y, g: &Image| -> Result<(), CodecError> {
+        let at = y as usize * row;
+        out.data_mut()[at..at + g.data().len()].copy_from_slice(g.data());
+        Ok(())
+    })?;
+    out.warnings = t.warnings.clone();
+    Ok(out)
+}
+
+/// A page opened from a list of the file's directories that the caller already holds is the
+/// page `open` gives, and the list is not made again for it: `open` lists every directory to
+/// find one page, which made reading each of n pages in turn cost n² directories.
+#[test]
+fn a_page_opened_from_a_list_is_the_same_page_without_listing_again() {
+    let n = (W * H) as usize;
+    let dirs: Vec<Dir> = (0..4).map(|i| strips(W, H, 8, 1, 1, 5, &noise(n, 50 + i))).collect();
+    let built = build(true, false, &dirs, &[0, 1, 2, 3]);
+    let info = tiff_info(&built.bytes).unwrap();
+    assert_eq!(info.pages.len(), 4);
+    for page in 0..4 {
+        let want = banded(&built.bytes, Some(page), &Limits::banded(), false).unwrap();
+        let got = listed(&built.bytes, &info, page).unwrap();
+        assert!(got.data() == want.data(), "page {page}");
+        assert_eq!(got.warnings, want.warnings, "page {page}");
+    }
+    assert!(matches!(TiffBands::open_listed(&built.bytes, &info, 4, &Limits::banded()), Err(CodecError::InvalidImage(_))));
+
+    // With the first directory's link to the next one cut, the file lists one page; the list
+    // made before still opens the others, each read where the list says it is.
+    let mut cut = built.bytes.clone();
+    let link = built.next_at[0] as usize;
+    cut[link..link + 4].fill(0);
+    assert_eq!(tiff_info(&cut).unwrap().pages.len(), 1);
+    assert!(TiffBands::open(&cut, Some(3), &Limits::banded()).is_err());
+    let got = listed(&cut, &info, 3).unwrap();
+    assert!(got.data() == banded(&built.bytes, Some(3), &Limits::banded(), false).unwrap().data());
+}
+
+/// A list holds offsets a file gave, so it is no more trusted than the file: one made of other
+/// bytes, or pointing past the end, is an error or some image, and the limits hold as in `open`.
+#[test]
+fn a_list_that_does_not_fit_the_bytes_is_refused_or_read_as_the_file_stands() {
+    let n = (W * H) as usize;
+    let dirs = [strips(W, H, 8, 1, 1, 5, &noise(n, 60)), strips(W, H, 8, 1, 1, 5, &noise(n, 61))];
+    let little = build(true, false, &dirs, &[0, 1]).bytes;
+    let info = tiff_info(&little).unwrap();
+    // Another byte order, another format.
+    let big_endian = build(false, false, &dirs, &[0, 1]).bytes;
+    assert!(matches!(TiffBands::open_listed(&big_endian, &info, 1, &Limits::banded()), Err(CodecError::InvalidImage(_))));
+    let big_tiff = build(true, true, &dirs, &[0, 1]).bytes;
+    assert!(matches!(TiffBands::open_listed(&big_tiff, &info, 1, &Limits::banded()), Err(CodecError::InvalidImage(_))));
+    assert!(TiffBands::open_listed(b"not a tiff", &info, 0, &Limits::banded()).is_err());
+    // Directories that are not there: past the end, at the very end, inside the header, and
+    // every offset of a short file.
+    for at in [u64::MAX, little.len() as u64, little.len() as u64 - 1, 0, 1, 4] {
+        let mut wrong = info.clone();
+        wrong.pages[1].ifd_offset = at;
+        assert!(TiffBands::open_listed(&little, &wrong, 1, &Limits::banded()).is_err(), "directory at {at}");
+    }
+    for at in 0..little.len() as u64 {
+        let mut wrong = info.clone();
+        wrong.pages[1].ifd_offset = at;
+        if let Ok(mut t) = TiffBands::open_listed(&little, &wrong, 1, &Limits::banded()) {
+            let _ = t.decode(|_, _, _: &Image| -> Result<(), CodecError> { Ok(()) });
+        }
+    }
+    // The limits are those of `open`.
+    let few_pixels = Limits { max_pixels: 16, ..Limits::banded() };
+    assert!(matches!(TiffBands::open_listed(&little, &info, 1, &few_pixels), Err(CodecError::LimitExceeded(_))));
+    let tiny = Limits { max_alloc: 1, ..Limits::banded() };
+    assert!(matches!(TiffBands::open_listed(&little, &info, 1, &tiny), Err(CodecError::LimitExceeded(_))));
+}
+
 #[test]
 fn a_cut_off_page_of_several_warns_in_the_whole_image_order() {
     // Truncated before MorePages, as the whole-image decode reports them (#8536 review).

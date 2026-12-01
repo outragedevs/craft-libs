@@ -68,6 +68,12 @@ fn open_page(bytes: &[u8], page: Option<usize>) -> Result<(File<'_>, Ifd, Option
         Some(i) => i,
         None => info.default_page().ok_or_else(|| err("no image directory"))?,
     };
+    listed_page(file, &info, index)
+}
+
+/// [`open_page`] for directory `index` of a list already made: the directory is read where the
+/// list says it is, and the list is not made again.
+fn listed_page<'a>(file: File<'a>, info: &ifd::TiffInfo, index: usize) -> Result<(File<'a>, Ifd, Option<DecodeWarning>), CodecError> {
     let p = info
         .pages
         .get(index)
@@ -108,9 +114,35 @@ impl<'a> TiffBands<'a> {
     /// whole image.
     pub fn open(bytes: &'a [u8], page: Option<usize>, limits: &Limits) -> Result<Self, CodecError> {
         let (file, dir, more) = open_page(bytes, page)?;
+        Self::prepared(bytes, &file, &dir, more, limits)
+    }
+
+    /// [`TiffBands::open`] for page `page` of `info`, the list [`crate::tiff_info`] made of
+    /// these same bytes. Opening a page lists every directory of the file to find it, so
+    /// opening each page of n in turn reads n² directories; a caller that holds the list reads
+    /// each page's own directory here and nothing else. The page is checked as `open` checks
+    /// it. A list made of other bytes is refused when its byte order or format differs, and
+    /// otherwise opens whatever these bytes hold where it points, as a damaged file would.
+    pub fn open_listed(bytes: &'a [u8], info: &ifd::TiffInfo, page: usize, limits: &Limits) -> Result<Self, CodecError> {
+        if camera_raw(bytes) {
+            return Err(CodecError::unsupported(
+                F,
+                "camera raw files (such as CR2, NEF, ARW or DNG) are not flat images; decode them with photocraft-raw",
+            ));
+        }
+        let file = File::parse(bytes).ok_or_else(|| err("not a TIFF or BigTIFF header"))?;
+        if (file.big, file.le) != (info.big_tiff, info.little_endian) {
+            return Err(CodecError::InvalidImage("the list of TIFF directories was made of another file".into()));
+        }
+        let (file, dir, more) = listed_page(file, info, page)?;
+        Self::prepared(bytes, &file, &dir, more, limits)
+    }
+
+    /// The bands of directory `dir`, checked against `limits`.
+    fn prepared(bytes: &'a [u8], file: &File<'_>, dir: &Ifd, more: Option<DecodeWarning>, limits: &Limits) -> Result<Self, CodecError> {
         // On 32-bit targets the whole image must still fit `max_alloc`, as it did before: the
         // document holding it shares the same small address space (wasm32: 4 GiB).
-        let p = prepare(&file, &dir, limits, cfg!(target_pointer_width = "32"))?;
+        let p = prepare(file, dir, limits, cfg!(target_pointer_width = "32"))?;
         let band = p.band_bytes()?;
         if band as u64 > limits.max_alloc {
             return Err(CodecError::LimitExceeded(format!(
@@ -119,8 +151,8 @@ impl<'a> TiffBands<'a> {
             )));
         }
         let mut icc = None;
-        let meta = metadata(&file, &dir, &mut icc);
-        let stored = ifd::orientation_of(&file, &dir);
+        let meta = metadata(file, dir, &mut icc);
+        let stored = ifd::orientation_of(file, dir);
         // Extra samples are dropped here only on 32-bit targets, where the whole image counts.
         let mut warnings = prepared_warnings(&p);
         warnings.extend(more);
