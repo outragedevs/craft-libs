@@ -68,18 +68,20 @@ fn open_page(bytes: &[u8], page: Option<usize>) -> Result<(File<'_>, Ifd, Option
         Some(i) => i,
         None => info.default_page().ok_or_else(|| err("no image directory"))?,
     };
-    listed_page(file, &info, index)
+    let pages = info.page_count();
+    listed_page(file, &info, pages, index)
 }
 
 /// [`open_page`] for directory `index` of a list already made: the directory is read where the
-/// list says it is, and the list is not made again.
-fn listed_page<'a>(file: File<'a>, info: &ifd::TiffInfo, index: usize) -> Result<(File<'a>, Ifd, Option<DecodeWarning>), CodecError> {
+/// list says it is, and the list is not made again. `pages` is the list's
+/// [`ifd::TiffInfo::page_count`], which the caller counts: counting goes over the whole list,
+/// so it is not done here, once for each page opened.
+fn listed_page<'a>(file: File<'a>, info: &ifd::TiffInfo, pages: usize, index: usize) -> Result<(File<'a>, Ifd, Option<DecodeWarning>), CodecError> {
     let p = info
         .pages
         .get(index)
         .ok_or_else(|| CodecError::InvalidImage(format!("TIFF page {index} does not exist (the file has {} directories)", info.pages.len())))?;
     let dir = file.ifd(p.ifd_offset).ok_or_else(|| err("image directory cut off"))?;
-    let pages = info.page_count();
     let more = (pages > 1).then(|| DecodeWarning::MorePages { total: info.complete.then_some(u32::try_from(pages).unwrap_or(u32::MAX)) });
     Ok((file, dir, more))
 }
@@ -124,6 +126,16 @@ impl<'a> TiffBands<'a> {
     /// it. A list made of other bytes is refused when its byte order or format differs, and
     /// otherwise opens whatever these bytes hold where it points, as a damaged file would.
     pub fn open_listed(bytes: &'a [u8], info: &ifd::TiffInfo, page: usize, limits: &Limits) -> Result<Self, CodecError> {
+        Self::open_counted(bytes, info, info.page_count(), page, limits)
+    }
+
+    /// [`TiffBands::open_listed`] for a caller that opens many pages of one list and has
+    /// counted its pages: `pages` is [`ifd::TiffInfo::page_count`] of `info`. `open_listed`
+    /// counts them for each page it opens, which goes over the whole list, so opening each
+    /// page of n in turn still looked at n² list entries; here nothing but the page's own
+    /// entry is looked at. The count is used for the [`DecodeWarning::MorePages`] the page
+    /// opens with and for nothing else: a wrong one gives a wrong warning, never another page.
+    pub fn open_counted(bytes: &'a [u8], info: &ifd::TiffInfo, pages: usize, page: usize, limits: &Limits) -> Result<Self, CodecError> {
         if camera_raw(bytes) {
             return Err(CodecError::unsupported(
                 F,
@@ -134,7 +146,7 @@ impl<'a> TiffBands<'a> {
         if (file.big, file.le) != (info.big_tiff, info.little_endian) {
             return Err(CodecError::InvalidImage("the list of TIFF directories was made of another file".into()));
         }
-        let (file, dir, more) = listed_page(file, info, page)?;
+        let (file, dir, more) = listed_page(file, info, pages, page)?;
         Self::prepared(bytes, &file, &dir, more, limits)
     }
 
@@ -947,6 +959,57 @@ fn prepare(f: &File<'_>, dir: &Ifd, limits: &Limits, whole: bool) -> Result<Prep
 mod tests {
     use super::*;
     use crate::{EncodeOptions, ExtraSample, Format};
+
+    /// A TIFF of `pages` one-pixel grey pages: all directories, next to no pixels.
+    fn one_pixel_pages(pages: usize) -> Vec<u8> {
+        use craft_tiff::{IfdBuilder, ImageData, Value, tags};
+        let page = || {
+            let mut ifd = IfdBuilder::new()
+                .with(tags::IMAGE_WIDTH, Value::Long(vec![1]))
+                .with(tags::IMAGE_LENGTH, Value::Long(vec![1]))
+                .with(tags::BITS_PER_SAMPLE, Value::Short(vec![8]))
+                .with(tags::COMPRESSION, Value::Short(vec![1]))
+                .with(tags::PHOTOMETRIC, Value::Short(vec![1]))
+                .with(tags::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+            ifd.set_image(ImageData::Strips { rows_per_strip: 1, strips: vec![vec![128]] });
+            ifd
+        };
+        let ifds: Vec<_> = (0..pages).map(|_| page()).collect();
+        craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&ifds).unwrap()
+    }
+
+    /// Opening every page of a list whose pages the caller has counted looks at no entry of
+    /// the list but each page's own. `open_listed` counted the pages for the `MorePages`
+    /// warning of each page it opened, going over the whole list every time: 400 pages looked
+    /// at 160,000 entries, 20,000 pages at 400 million.
+    #[test]
+    fn pages_opened_with_their_count_given_do_not_count_the_list_again() {
+        let looked_at = || ifd::PAGE_COUNT_ENTRIES.with(std::cell::Cell::get);
+        let bytes = one_pixel_pages(400);
+        let info = ifd::tiff_info(&bytes).unwrap();
+        let before = looked_at();
+        let pages = info.page_count();
+        assert_eq!((pages, looked_at() - before), (400, 400), "counted once: one look at each entry");
+        let before = looked_at();
+        for page in 0..400 {
+            let counted = TiffBands::open_counted(&bytes, &info, pages, page, &Limits::banded()).unwrap();
+            assert_eq!(counted.warnings, vec![DecodeWarning::MorePages { total: Some(400) }], "page {page}");
+        }
+        assert_eq!(looked_at() - before, 0, "no page counts the list");
+        // What `open_listed` and `open` give for the page, the first of which counts for itself.
+        let before = looked_at();
+        let listed = TiffBands::open_listed(&bytes, &info, 399, &Limits::banded()).unwrap();
+        assert_eq!(looked_at() - before, 400);
+        let counted = TiffBands::open_counted(&bytes, &info, pages, 399, &Limits::banded()).unwrap();
+        let opened = TiffBands::open(&bytes, Some(399), &Limits::banded()).unwrap();
+        assert_eq!((counted.dimensions(), &counted.warnings), (listed.dimensions(), &listed.warnings));
+        assert_eq!((counted.dimensions(), &counted.warnings), (opened.dimensions(), &opened.warnings));
+        // A single page has no such warning, and a page that is not in the list is refused.
+        let one = one_pixel_pages(1);
+        let info = ifd::tiff_info(&one).unwrap();
+        assert!(TiffBands::open_counted(&one, &info, info.page_count(), 0, &Limits::banded()).unwrap().warnings.is_empty());
+        assert!(matches!(TiffBands::open_counted(&one, &info, 1, 1, &Limits::banded()), Err(CodecError::InvalidImage(_))));
+    }
 
     /// `TiffBands::open` drops extra samples over the budget only on 32-bit targets (wasm32),
     /// so it reports them through the same function as the whole-image decode.

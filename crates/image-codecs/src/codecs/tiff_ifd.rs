@@ -415,6 +415,13 @@ pub struct TiffInfo {
     pub complete: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many entries of directory lists this thread looked at to count pages
+    /// ([`TiffInfo::page_count`]): the whole list each time.
+    pub(crate) static PAGE_COUNT_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl TiffInfo {
     /// The page opened by default, like Photoshop: the first full-resolution directory of the
     /// main chain (reduced-resolution copies and masks are skipped), else the first directory.
@@ -427,6 +434,8 @@ impl TiffInfo {
 
     /// Full-resolution pages in the main chain (what Photoshop calls the pages of the file).
     pub fn page_count(&self) -> usize {
+        #[cfg(test)]
+        PAGE_COUNT_ENTRIES.with(|c| c.set(c.get().saturating_add(self.pages.len())));
         self.pages.iter().filter(|p| p.parent.is_none() && p.kind == TiffPageKind::Page).count()
     }
 }
