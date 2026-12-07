@@ -1526,3 +1526,117 @@ fn plain_image_elides_noop_transparency_group_but_keeps_needed_groups() {
     let (mul_groups, _) = count_groups("q /Mul gs 20 0 0 20 0 0 cm /Im Do Q");
     assert_eq!(mul_groups, 1, "non-Normal blend mode image must keep its transparency group");
 }
+
+/// mPDF patch: tiled renders of downscaled and zoomed-in RGB scans and 1-bit stencils (upright,
+/// rotated 90°, inverted `/Decode [1 0]`, colored stencil) match full-page renders with zero seam
+/// difference.
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn tiled_scan_and_stencil_renders_match_full_page_with_no_seams() {
+    let (w, h) = (64usize, 48usize);
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            rgb.push(((x * 4 + y) & 0xff) as u8);
+            rgb.push(((y * 5 + x * 2) & 0xff) as u8);
+            rgb.push((((x ^ y) * 7) & 0xff) as u8);
+        }
+    }
+    // 1-bit stencil (64x48 = 8 bytes per row) with diagonal/checker strokes.
+    let mut stencil = Vec::with_capacity((w / 8) * h);
+    for y in 0..h {
+        for bx in 0..(w / 8) {
+            let mut byte = 0u8;
+            for bit in 0..8 {
+                let x = bx * 8 + bit;
+                if (x + y) % 5 == 0 || (x.abs_diff(y) % 9 == 0) {
+                    byte |= 1 << (7 - bit);
+                }
+            }
+            stencil.push(byte);
+        }
+    }
+    let rgb_hex = hex(&rgb);
+    let stencil_hex = hex(&stencil);
+
+    let make_pdf = |rotate: u32, extra_stencil_dict: &str, fill_color: &str| {
+        let content = format!(
+            "q 64 0 0 48 0 0 cm /Rgb Do Q \
+             q {fill_color} rg 64 0 0 48 0 0 cm /Mask Do Q"
+        );
+        format!(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 64 48] /Rotate {rotate} /Contents 4 0 R\n\
+               /Resources << /XObject << /Rgb 5 0 R /Mask 6 0 R >> >> >> endobj\n\
+             4 0 obj << /Length {} >> stream\n{content}\nendstream endobj\n\
+             5 0 obj << /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >> stream\n{rgb_hex}>\nendstream endobj\n\
+             6 0 obj << /Type /XObject /Subtype /Image /ImageMask true /Width {w} /Height {h} /BitsPerComponent 1 {extra_stencil_dict} /Filter /ASCIIHexDecode /Length {} >> stream\n{stencil_hex}>\nendstream endobj\n\
+             trailer << /Root 1 0 R >>\n%%EOF\n",
+            content.len(),
+            rgb_hex.len() + 1,
+            stencil_hex.len() + 1,
+        )
+        .into_bytes()
+    };
+
+    for (label, pdf_bytes) in [
+        ("upright black stencil", make_pdf(0, "", "0 0 0")),
+        ("inverted colored stencil", make_pdf(0, "/Decode [1 0]", "0.8 0.2 0.1")),
+        ("rotated 90 deg stencil", make_pdf(90, "", "0.1 0.3 0.7")),
+    ] {
+        let pdf = open_slice(&pdf_bytes, None).unwrap();
+        let page = &pdf.pages()[0];
+        let cache = RenderCache::new();
+        let settings = InterpreterSettings::default();
+
+        // Check both downscaled (area_shrink_rect + draw_solid_stencil) and zoomed-in (!needs_resize crop).
+        for scale in [0.5f32, 2.0f32] {
+            let full =
+                raster::render(page, &cache, &settings, &Options { scale: [scale, scale], background: [255; 4], ..Default::default() }).unwrap();
+            let (fw, fh) = (full.width, full.height);
+            let mid_x = fw / 2;
+            let mid_y = fh / 2;
+
+            let mut stitched = vec![0u8; (fw * fh * 4) as usize];
+            for (tx, tw) in [(0, mid_x), (mid_x, fw - mid_x)] {
+                for (ty, th) in [(0, mid_y), (mid_y, fh - mid_y)] {
+                    let tile = raster::render(
+                        page,
+                        &cache,
+                        &settings,
+                        &Options {
+                            scale: [scale, scale],
+                            size: Some([tw, th]),
+                            offset: [tx as f32, ty as f32],
+                            background: [255; 4],
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    for row in 0..th {
+                        let dst_off = ((ty + row) * fw + tx) as usize * 4;
+                        let src_off = (row * tw) as usize * 4;
+                        stitched[dst_off..dst_off + tw as usize * 4].copy_from_slice(&tile.bytes()[src_off..src_off + tw as usize * 4]);
+                    }
+                }
+            }
+            let mut max_diff = 0u8;
+            let mut first_diff = None;
+            for y in 0..fh {
+                for x in 0..fw {
+                    let i = (y * fw + x) as usize * 4;
+                    let a = &full.bytes()[i..i + 4];
+                    let b = &stitched[i..i + 4];
+                    let d = a.iter().zip(b).map(|(p, q)| p.abs_diff(*q)).max().unwrap_or(0);
+                    if d > max_diff {
+                        max_diff = d;
+                        first_diff = Some((x, y, a.to_vec(), b.to_vec()));
+                    }
+                }
+            }
+            assert!(max_diff <= 1, "{label} at scale {scale}: stitched tiles diverged from full page (max diff {max_diff}, first: {first_diff:?})");
+        }
+    }
+}

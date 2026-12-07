@@ -262,6 +262,25 @@ fn nearest_source_index(src: u32, dst: u32, index: u32) -> usize {
     ((u64::from(index) * step + (step >> 1)) >> 32) as usize
 }
 
+/// mPDF patch: exact integer premultiply matching `AlphaColor::from_rgba8(..).premultiply().to_rgba8()`
+/// for all 65,536 `(c, a)` pairs without floating-point conversions or division. Because 255 is
+/// odd, `(c * a) / 255.0` never lands on an exact half-integer.
+#[inline]
+fn premul_u8(c: u8, a: u8) -> u8 {
+    let t = u32::from(c) * u32::from(a) + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+/// mPDF patch: premultiply straight `[r, g, b]` with `a` using exact integer arithmetic.
+#[inline]
+fn premul_rgba_pixel([r, g, b]: [u8; 3], a: u8) -> [u8; 4] {
+    match a {
+        255 => [r, g, b, 255],
+        0 => [0, 0, 0, 0],
+        _ => [premul_u8(r, a), premul_u8(g, a), premul_u8(b, a), a],
+    }
+}
+
 /// PdfCraft patch (#624): nearest-resizes a colour image and its same-sized soft mask straight
 /// into premultiplied RGBA of `target` size. Colour and mask come from the same source pixel, so
 /// this equals a nearest resize of the expanded RGBA followed by premultiplying each pixel.
@@ -280,18 +299,13 @@ fn nearest_premultiplied_rgba(
         let sy = nearest_source_index(source.1, target.1, ty);
         for tx in 0..target.0 {
             let si = sy * source.0 as usize + nearest_source_index(source.0, target.0, tx);
-            let [r, g, b] = match samples.get(si * channels..si * channels + channels)? {
+            let rgb = match samples.get(si * channels..si * channels + channels)? {
                 [v] => [*v; 3],
                 [r, g, b] => [*r, *g, *b],
                 _ => return None,
             };
             let a = *alpha.get(si)?;
-            out.extend_from_slice(
-                &AlphaColor::from_rgba8(r, g, b, a)
-                    .premultiply()
-                    .to_rgba8()
-                    .to_u8_array(),
-            );
+            out.extend_from_slice(&premul_rgba_pixel(rgb, a));
         }
     }
     Some(out)
@@ -339,14 +353,24 @@ struct AreaAxis {
 }
 
 impl AreaAxis {
+    #[cfg(test)]
     fn new(src: u32, dst: u32) -> Option<Self> {
-        let n = dst as usize;
+        Self::new_range(src, dst, 0, dst)
+    }
+
+    /// mPDF patch: build area taps only for target coordinates `t0..t1`, keeping exact tap weights
+    /// as [`Self::new`] so tiled renders match full-page renders bit for bit.
+    fn new_range(src: u32, dst: u32, t0: u32, t1: u32) -> Option<Self> {
+        if t0 >= t1 || t1 > dst || dst > src {
+            return None;
+        }
+        let n = (t1 - t0) as usize;
         let (mut first, mut offsets, mut weights) = (Vec::new(), Vec::new(), Vec::new());
         first.try_reserve_exact(n).ok()?;
         offsets.try_reserve_exact(n.checked_add(1)?).ok()?;
         weights.try_reserve_exact((src as usize).checked_add(n.checked_mul(2)?)?).ok()?;
         offsets.push(0);
-        for t in 0..dst {
+        for t in t0..t1 {
             let mut start = None;
             for (s, w) in area_taps(src, dst, t) {
                 start.get_or_insert(s);
@@ -359,11 +383,61 @@ impl AreaAxis {
         Some(Self { first, offsets, weights })
     }
 
-    /// Target `t`'s first source sample and its weights.
+    /// Inclusive-exclusive source span `[sx0, sx1)` referenced by all taps in this range.
+    fn source_span(&self) -> Option<(usize, usize)> {
+        let sx0 = *self.first.first()?;
+        let last_idx = self.first.len().checked_sub(1)?;
+        let (last_first, last_weights) = self.get(last_idx)?;
+        let sx1 = last_first.checked_add(last_weights.len())?;
+        Some((sx0, sx1))
+    }
+
+    /// Target `t`'s first source sample and its weights (indexed relative to `t0`).
     fn get(&self, t: usize) -> Option<(usize, &[u32])> {
         let (lo, hi) = (*self.offsets.get(t)?, *self.offsets.get(t.checked_add(1)?)?);
         Some((*self.first.get(t)?, self.weights.get(lo..hi)?))
     }
+}
+
+/// mPDF patch: sub-rectangle `(x0, y0, x1, y1)` of a `raster` that can affect a `canvas` when
+/// drawn with `draw_transform`. Pads canvas by 2 device pixels for antialiasing and raster by 2
+/// pixels for bilinear/bicubic filtering so cropped interior edges are never sampled. Returns
+/// `None` if off-canvas, or the full raster when the transform is non-invertible or non-finite.
+fn visible_raster_rect(
+    draw_transform: Affine,
+    raster: (u32, u32),
+    canvas: (u16, u16),
+) -> Option<(u32, u32, u32, u32)> {
+    let (rw, rh) = raster;
+    let (cw, ch) = (f64::from(canvas.0), f64::from(canvas.1));
+    if rw == 0 || rh == 0 || cw <= 0.0 || ch <= 0.0 {
+        return None;
+    }
+    let det = draw_transform.determinant();
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return Some((0, 0, rw, rh));
+    }
+    let inv = draw_transform.inverse();
+    if !inv.as_coeffs().iter().all(|v| v.is_finite()) {
+        return Some((0, 0, rw, rh));
+    }
+    let src_bbox = inv
+        .transform_rect_bbox(Rect::new(-2.0, -2.0, cw + 2.0, ch + 2.0))
+        .inflate(2.0, 2.0);
+    if ![src_bbox.x0, src_bbox.y0, src_bbox.x1, src_bbox.y1]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Some((0, 0, rw, rh));
+    }
+    let x0 = src_bbox.x0.floor().clamp(0.0, f64::from(rw)) as u32;
+    let y0 = src_bbox.y0.floor().clamp(0.0, f64::from(rh)) as u32;
+    let x1 = src_bbox.x1.ceil().clamp(0.0, f64::from(rw)) as u32;
+    let y1 = src_bbox.y1.ceil().clamp(0.0, f64::from(rh)) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    Some((x0, y0, x1, y1))
 }
 
 /// PdfCraft patch: shrinks `N`-channel samples from `source` to `target` (no side larger than its
@@ -373,14 +447,29 @@ impl AreaAxis {
 /// nothing is dropped: nearest-neighbour keeps one sample in N per axis, so a scan shown at screen
 /// size lost the strokes of its text. Premultiplied input stays premultiplied. `None` if nothing
 /// shrinks, the sizes don't fit or a buffer cannot be allocated.
+#[cfg(test)]
 fn area_shrink<const N: usize>(data: &[u8], source: (u32, u32), target: (u32, u32)) -> Option<Vec<u8>> {
+    area_shrink_rect::<N>(data, source, target, (0, 0, target.0, target.1))
+}
+
+/// mPDF patch: [`area_shrink`] restricted to target sub-rectangle `(rx0, ry0, rx1, ry1)`. Reads
+/// source slices directly without a per-row copy and touches only the source rows/columns needed
+/// by the tile, while producing bit-for-bit identical samples to slicing a full [`area_shrink`].
+fn area_shrink_rect<const N: usize>(
+    data: &[u8],
+    source: (u32, u32),
+    target: (u32, u32),
+    rect: (u32, u32, u32, u32),
+) -> Option<Vec<u8>> {
     if data.len() != source_byte_len(source.0, source.1, N, MAX_IMAGE_PIXELS)? {
         return None;
     }
     let row_len = (source.0 as usize).checked_mul(N)?;
-    area_shrink_rows::<N>(source, target, |s, row| {
-        let start = s.checked_mul(row_len)?;
-        row.copy_from_slice(data.get(start..start.checked_add(row_len)?)?);
+    area_shrink_rows_rect::<N>(source, target, rect, |s, sx0, sx1, row| {
+        let row_start = s.checked_mul(row_len)?;
+        let from = row_start.checked_add(sx0.checked_mul(N)?)?;
+        let to = row_start.checked_add(sx1.checked_mul(N)?)?;
+        row.copy_from_slice(data.get(from..to)?);
         Some(())
     })
 }
@@ -390,11 +479,24 @@ fn area_shrink<const N: usize>(data: &[u8], source: (u32, u32), target: (u32, u3
 /// row at a time as it is averaged. The result equals premultiplying the expanded RGBA and
 /// shrinking that, without building it: a 10718 × 13701 stencil shown at page size peaked at
 /// 1.16 GB with the full-resolution RGBA, which is 587 MB.
+#[cfg(test)]
 fn area_shrink_premultiplied(
     color: &ImageData,
     alpha: &[u8],
     source: (u32, u32),
     target: (u32, u32),
+) -> Option<Vec<u8>> {
+    area_shrink_premultiplied_rect(color, alpha, source, target, (0, 0, target.0, target.1))
+}
+
+/// mPDF patch: [`area_shrink_premultiplied`] restricted to target sub-rectangle
+/// `(rx0, ry0, rx1, ry1)` using exact integer premultiplication.
+fn area_shrink_premultiplied_rect(
+    color: &ImageData,
+    alpha: &[u8],
+    source: (u32, u32),
+    target: (u32, u32),
+    rect: (u32, u32, u32, u32),
 ) -> Option<Vec<u8>> {
     let (samples, channels) = match color {
         ImageData::Luma(luma) => (luma.data.as_slice(), 1),
@@ -406,35 +508,38 @@ fn area_shrink_premultiplied(
         return None;
     }
     let width = source.0 as usize;
-    area_shrink_rows::<4>(source, target, |s, row| {
-        let start = s.checked_mul(width)?;
-        let end = start.checked_add(width)?;
+    area_shrink_rows_rect::<4>(source, target, rect, |s, sx0, sx1, row| {
+        let row_start = s.checked_mul(width)?;
+        let start = row_start.checked_add(sx0)?;
+        let end = row_start.checked_add(sx1)?;
         let colors = samples.get(start.checked_mul(channels)?..end.checked_mul(channels)?)?;
         let alphas = alpha.get(start..end)?;
-        for ((out, px), a) in row.chunks_exact_mut(4).zip(colors.chunks_exact(channels)).zip(alphas) {
-            let [r, g, b] = match px {
+        for ((out, px), &a) in row.chunks_exact_mut(4).zip(colors.chunks_exact(channels)).zip(alphas) {
+            let rgb = match px {
                 [v] => [*v; 3],
                 [r, g, b] => [*r, *g, *b],
                 _ => return None,
             };
-            out.copy_from_slice(&AlphaColor::from_rgba8(r, g, b, *a).premultiply().to_rgba8().to_u8_array());
+            out.copy_from_slice(&premul_rgba_pixel(rgb, a));
         }
         Some(())
     })
 }
 
-/// PdfCraft patch: the area shrink behind [`area_shrink`], reading source row `s` through
-/// `read_row(s, row)` into a buffer of one row. Each target row averages the source rows it
-/// covers, and that row is shrunk across at once with taps worked out once per image, so work
-/// memory is one source row of samples, one of `u32` accumulators, one shrunk row and the
-/// horizontal taps (at most `sw + 2 × tw`): never the image. A side over
-/// `MAX_RESAMPLING_SOURCE_SIDE` is refused, so none of it exceeds a few times one source row.
-fn area_shrink_rows<const N: usize>(
+/// PdfCraft patch: the area shrink behind [`area_shrink`], reading source row `s` columns
+/// `sx0..sx1` through `read_row(s, sx0, sx1, row)` into a buffer of one row span. Each target row
+/// averages the source rows it covers, and that row is shrunk across at once with taps worked out
+/// once per image, so work memory is one source span of samples, one of `u32` accumulators, one
+/// shrunk span and the horizontal taps: never the whole image. A side over
+/// `MAX_RESAMPLING_SOURCE_SIDE` is refused.
+fn area_shrink_rows_rect<const N: usize>(
     source: (u32, u32),
     target: (u32, u32),
-    mut read_row: impl FnMut(usize, &mut [u8]) -> Option<()>,
+    rect: (u32, u32, u32, u32),
+    mut read_row: impl FnMut(usize, usize, usize, &mut [u8]) -> Option<()>,
 ) -> Option<Vec<u8>> {
     let ((sw, sh), (tw, th)) = (source, target);
+    let (rx0, ry0, rx1, ry1) = rect;
     // A side over MAX_RESAMPLING_SOURCE_SIDE would make the accumulator row and the tap table
     // several times larger than the samples (a 2^27 × 2 image of zeros is a tiny file).
     if tw == 0
@@ -444,40 +549,49 @@ fn area_shrink_rows<const N: usize>(
         || (tw, th) == (sw, sh)
         || sw > MAX_RESAMPLING_SOURCE_SIDE
         || sh > MAX_RESAMPLING_SOURCE_SIDE
+        || rx0 >= rx1
+        || ry0 >= ry1
+        || rx1 > tw
+        || ry1 > th
     {
         return None;
     }
-    let row_len = (sw as usize).checked_mul(N)?;
+    let (crop_w, crop_h) = (rx1 - rx0, ry1 - ry0);
+    // The taps depend only on the widths and requested column range.
+    let taps = if tw == sw { None } else { Some(AreaAxis::new_range(sw, tw, rx0, rx1)?) };
+    let (sx0, sx1) = match &taps {
+        None => (rx0 as usize, rx1 as usize),
+        Some(t) => t.source_span()?,
+    };
+    let span_len = sx1.checked_sub(sx0)?.checked_mul(N)?;
     let zeroed = |len: usize| {
         let mut v = image_buffer(len)?;
         v.resize(len, 0);
         Some(v)
     };
-    let (mut source_row, mut shrunk_row) = (zeroed(row_len)?, image_buffer(row_len)?);
+    let (mut source_row, mut shrunk_row) = (zeroed(span_len)?, image_buffer(span_len)?);
     let mut acc: Vec<u32> = Vec::new();
-    acc.try_reserve_exact(row_len).ok()?;
-    acc.resize(row_len, 0);
-    // The taps depend only on the widths, so they are worked out once, not again for each row.
-    let taps = if tw == sw { None } else { Some(AreaAxis::new(sw, tw)?) };
+    acc.try_reserve_exact(span_len).ok()?;
+    acc.resize(span_len, 0);
     let out_len = match taps {
-        None => source_byte_len(tw, th, N, MAX_IMAGE_PIXELS)?,
-        Some(_) => image_byte_len(tw, th, N, MAX_IMAGE_PIXELS)?,
+        None => source_byte_len(crop_w, crop_h, N, MAX_IMAGE_PIXELS)?,
+        Some(_) => image_byte_len(crop_w, crop_h, N, MAX_IMAGE_PIXELS)?,
     };
     let mut out = image_buffer(out_len)?;
     // Weights sum to AREA_ONE (2^16) and samples are at most 255, so every sum fits in a u32.
     let round = |acc: u32| ((acc + (AREA_ONE as u32) / 2) >> 16).min(255) as u8;
     // The last source row read: neighbouring target rows share the row on their boundary.
     let mut loaded = None;
-    for t in 0..th {
-        // Vertical: the whole source rows target row `t` covers, averaged.
+    for t in ry0..ry1 {
+        // Vertical: the source row span target row `t` covers, averaged.
         let row: &[u8] = if th == sh {
-            read_row(t as usize, &mut source_row)?;
+            read_row(t as usize, sx0, sx1, &mut source_row)?;
             &source_row
         } else {
             acc.fill(0);
             for (s, w) in area_taps(sh, th, t) {
                 if loaded != Some(s) {
-                    read_row(s, &mut source_row)?;
+                    read_row(s, sx0, sx1, &mut source_row)?;
                     loaded = Some(s);
                 }
                 // A weight is at most AREA_ONE, so it fits in a u32.
@@ -490,14 +604,15 @@ fn area_shrink_rows<const N: usize>(
             shrunk_row.extend(acc.iter().map(|a| round(*a)));
             &shrunk_row
         };
-        // Horizontal: that row shrunk to `tw` samples.
+        // Horizontal: that row span shrunk to `crop_w` samples.
         let Some(taps) = &taps else {
             out.extend_from_slice(row);
             continue;
         };
-        for x in 0..tw as usize {
+        for x in 0..crop_w as usize {
             let (first, weights) = taps.get(x)?;
-            let samples = row.get(first * N..(first + weights.len()) * N)?;
+            let rel = first.checked_sub(sx0)?;
+            let samples = row.get(rel * N..(rel + weights.len()) * N)?;
             let mut acc = [0_u32; N];
             for (w, px) in weights.iter().zip(samples.chunks_exact(N)) {
                 for (a, v) in acc.iter_mut().zip(px) {
@@ -536,41 +651,144 @@ impl ImageBytes {
 /// Cap on per-worker glyph outline cache entries so long-lived sessions do not grow unboundedly.
 const MAX_OUTLINE_CACHE_ENTRIES: usize = 8192;
 
-/// PdfCraft patch: [`area_shrink`] for an image's pixel format. If it cannot run, the image keeps
-/// its source resolution, as when [`Renderer::resize_image_data`] fails.
-fn area_resize(
+/// PdfCraft patch: [`area_shrink_rect`] for an image's pixel format. If it cannot run, the image
+/// keeps its source resolution, as when [`Renderer::resize_image_data`] fails.
+fn area_resize_rect(
     data: ImageBytes,
     source: (u32, u32),
     target: (u32, u32),
+    rect: (u32, u32, u32, u32),
     format: ImagePixelFormat,
-) -> (ImageBytes, u32, u32) {
+) -> Option<Vec<u8>> {
     let slice = data.as_slice();
-    let shrunk = match format {
-        ImagePixelFormat::Luma => area_shrink::<1>(slice, source, target),
-        ImagePixelFormat::Rgb => area_shrink::<3>(slice, source, target),
-        ImagePixelFormat::Rgba => area_shrink::<4>(slice, source, target),
-    };
-    match shrunk {
-        Some(out) => (ImageBytes::Owned(out), target.0, target.1),
-        None => {
-            log::warn!(
-                "Image area shrink failed or exceeded its buffer limit; falling back to source data"
-            );
-            (data, source.0, source.1)
-        }
+    match format {
+        ImagePixelFormat::Luma => area_shrink_rect::<1>(slice, source, target, rect),
+        ImagePixelFormat::Rgb => area_shrink_rect::<3>(slice, source, target, rect),
+        ImagePixelFormat::Rgba => area_shrink_rect::<4>(slice, source, target, rect),
     }
 }
 
-/// PdfCraft patch: premultiplies straight RGBA samples in place.
+/// PdfCraft patch: premultiplies straight RGBA samples in place using exact integer arithmetic.
 fn premultiply_rgba(rgba: &mut [u8]) {
     let (chunks, _) = rgba.as_chunks_mut::<4>();
     for chunk in chunks {
         let [r, g, b, a] = *chunk;
-        *chunk = AlphaColor::from_rgba8(r, g, b, a)
-            .premultiply()
-            .to_rgba8()
-            .to_u8_array();
+        *chunk = premul_rgba_pixel([r, g, b], a);
     }
+}
+
+/// mPDF patch: expand sub-rectangle `(rx0, ry0, rx1, ry1)` of `image_data` (and optional same-size
+/// `alpha_data`) straight into premultiplied RGBA8 without allocating a full-image RGBA buffer.
+fn expand_rect_to_premul_rgba(
+    image_data: &ImageData,
+    alpha_data: Option<&LumaData>,
+    rect: (u32, u32, u32, u32),
+) -> Option<Vec<u8>> {
+    let (rx0, ry0, rx1, ry1) = rect;
+    let (crop_w, crop_h) = (rx1.checked_sub(rx0)?, ry1.checked_sub(ry0)?);
+    let len = image_byte_len(crop_w, crop_h, 4, MAX_IMAGE_PIXELS)?;
+    let mut rgba = image_buffer(len)?;
+    let src_w = image_data.width() as usize;
+    let (x0, x1) = (rx0 as usize, rx1 as usize);
+    match (image_data, alpha_data) {
+        (ImageData::Luma(luma), None) => {
+            for y in ry0 as usize..ry1 as usize {
+                let row_start = y.checked_mul(src_w)?;
+                let slice = luma.data.get(row_start.checked_add(x0)?..row_start.checked_add(x1)?)?;
+                rgba.extend(slice.iter().flat_map(|&g| [g, g, g, 255]));
+            }
+        }
+        (ImageData::Rgb(rgb), None) => {
+            let row_bytes = src_w.checked_mul(3)?;
+            let byte_x0 = x0.checked_mul(3)?;
+            let byte_x1 = x1.checked_mul(3)?;
+            for y in ry0 as usize..ry1 as usize {
+                let row_start = y.checked_mul(row_bytes)?;
+                let slice = rgb
+                    .data
+                    .get(row_start.checked_add(byte_x0)?..row_start.checked_add(byte_x1)?)?;
+                rgba.extend(
+                    slice
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .flat_map(|&[r, g, b]| [r, g, b, 255]),
+                );
+            }
+        }
+        (ImageData::Luma(luma), Some(alpha)) => {
+            for y in ry0 as usize..ry1 as usize {
+                let row_start = y.checked_mul(src_w)?;
+                let c_slice =
+                    luma.data.get(row_start.checked_add(x0)?..row_start.checked_add(x1)?)?;
+                let a_slice =
+                    alpha.data.get(row_start.checked_add(x0)?..row_start.checked_add(x1)?)?;
+                for (&g, &a) in c_slice.iter().zip(a_slice) {
+                    rgba.extend_from_slice(&premul_rgba_pixel([g, g, g], a));
+                }
+            }
+        }
+        (ImageData::Rgb(rgb), Some(alpha)) => {
+            let row_bytes = src_w.checked_mul(3)?;
+            let byte_x0 = x0.checked_mul(3)?;
+            let byte_x1 = x1.checked_mul(3)?;
+            for y in ry0 as usize..ry1 as usize {
+                let c_row = y.checked_mul(row_bytes)?;
+                let a_row = y.checked_mul(src_w)?;
+                let c_slice = rgb
+                    .data
+                    .get(c_row.checked_add(byte_x0)?..c_row.checked_add(byte_x1)?)?;
+                let a_slice = alpha
+                    .data
+                    .get(a_row.checked_add(x0)?..a_row.checked_add(x1)?)?;
+                for (&[r, g, b], &a) in c_slice.as_chunks::<3>().0.iter().zip(a_slice) {
+                    rgba.extend_from_slice(&premul_rgba_pixel([r, g, b], a));
+                }
+            }
+        }
+    }
+    Some(rgba)
+}
+
+/// mPDF patch: expand sub-rectangle `(rx0, ry0, rx1, ry1)` of a 1-channel stencil alpha buffer
+/// into premultiplied RGBA8 via a precomputed 256-entry color LUT.
+fn expand_stencil_rect_to_rgba(
+    alpha: &[u8],
+    src_w: u32,
+    rect: (u32, u32, u32, u32),
+    lut: &[[u8; 4]; 256],
+) -> Option<Vec<u8>> {
+    let (rx0, ry0, rx1, ry1) = rect;
+    let (crop_w, crop_h) = (rx1.checked_sub(rx0)?, ry1.checked_sub(ry0)?);
+    let len = image_byte_len(crop_w, crop_h, 4, MAX_IMAGE_PIXELS)?;
+    let mut rgba = image_buffer(len)?;
+    let stride = src_w as usize;
+    let (x0, x1) = (rx0 as usize, rx1 as usize);
+    for y in ry0 as usize..ry1 as usize {
+        let row_start = y.checked_mul(stride)?;
+        let slice = alpha.get(row_start.checked_add(x0)?..row_start.checked_add(x1)?)?;
+        for &a in slice {
+            rgba.extend_from_slice(&lut[usize::from(a)]);
+        }
+    }
+    Some(rgba)
+}
+
+/// PdfCraft patch: pad a Type 3 glyph's RGBA raster with a 2-pixel transparent frame so bilinear
+/// or bicubic interpolation does not smear the border.
+fn pad_type3_glyph_rgba(rgba_data: Vec<u8>, img_width: u32, img_height: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let (width, height) = (img_width.checked_add(4)?, img_height.checked_add(4)?);
+    let len = image_byte_len(width, height, 4, MAX_IMAGE_PIXELS)?;
+    let mut padded = image_buffer(len)?;
+    let row_len = width as usize * 4;
+    padded.resize(row_len * 2, 0);
+    for row in rgba_data.chunks_exact(img_width as usize * 4) {
+        padded.extend([0; 8]);
+        padded.extend_from_slice(row);
+        padded.extend([0; 8]);
+    }
+    padded.resize(len, 0);
+    Some((padded, width, height))
 }
 
 /// PdfCraft patch: most pieces one dashed stroke may be cut into. Stroke expansion keeps every
@@ -1481,13 +1699,119 @@ impl Renderer {
             (new_width, new_height)
         };
         let needs_resize = (new_width, new_height) != (source_width, source_height);
+        let canvas = (self.ctx.width(), self.ctx.height());
+
+        // mPDF patch: for area-averaged shrinks outside Type 3 glyphs, compute the visible target
+        // sub-rectangle first and run `area_shrink` only over those target rows/columns, producing
+        // bit-for-bit identical tile seams while touching only the visible slice of a 300 DPI scan.
+        if needs_resize && area && !self.in_type3_glyph {
+            let target_transform = match snapped {
+                Some((w, h, draw)) if (new_width, new_height) == (w, h) => draw,
+                _ => {
+                    cur_transform
+                        * Affine::scale_non_uniform(
+                            source_width as f64 / new_width as f64,
+                            source_height as f64 / new_height as f64,
+                        )
+                }
+            };
+            let Some(rect) = visible_raster_rect(target_transform, (new_width, new_height), canvas)
+            else {
+                return;
+            };
+            let (crop_w, crop_h) = (rect.2 - rect.0, rect.3 - rect.1);
+            let shrunk_rgba = if let Some(alpha) = &alpha_data {
+                area_shrink_premultiplied_rect(
+                    &image_data,
+                    &alpha.data,
+                    (source_width, source_height),
+                    (new_width, new_height),
+                    rect,
+                )
+            } else {
+                let (bytes, format) = match &image_data {
+                    ImageData::Luma(luma) => (ImageBytes::Shared(luma.data.clone()), ImagePixelFormat::Luma),
+                    ImageData::Rgb(rgb) => (ImageBytes::Shared(rgb.data.clone()), ImagePixelFormat::Rgb),
+                };
+                area_resize_rect(
+                    bytes,
+                    (source_width, source_height),
+                    (new_width, new_height),
+                    rect,
+                    format,
+                )
+                .and_then(|shrunk| {
+                    let len = image_byte_len(crop_w, crop_h, 4, MAX_IMAGE_PIXELS)?;
+                    let mut rgba = image_buffer(len)?;
+                    match format {
+                        ImagePixelFormat::Luma => {
+                            rgba.extend(shrunk.iter().flat_map(|&g| [g, g, g, 255]));
+                        }
+                        ImagePixelFormat::Rgb => {
+                            rgba.extend(
+                                shrunk
+                                    .as_chunks::<3>()
+                                    .0
+                                    .iter()
+                                    .flat_map(|&[r, g, b]| [r, g, b, 255]),
+                            );
+                        }
+                        ImagePixelFormat::Rgba => {}
+                    }
+                    Some(rgba)
+                })
+            };
+            if let Some(rgba_data) = shrunk_rgba
+                && image_byte_len(crop_w, crop_h, 4, MAX_IMAGE_PIXELS).is_some()
+            {
+                let pixmap = Pixmap::from_parts_with_opacity(
+                    bytemuck::cast_vec(rgba_data),
+                    crop_w as u16,
+                    crop_h as u16,
+                    may_have_transparency,
+                );
+                let draw_transform =
+                    target_transform * Affine::translate((f64::from(rect.0), f64::from(rect.1)));
+                self.draw_pixmap(Arc::new(pixmap), quality, draw_transform);
+                return;
+            }
+            log::warn!(
+                "Image area shrink failed or exceeded its buffer limit; falling back to source data"
+            );
+        }
+
+        // mPDF patch: when drawing at source resolution (zoomed-in tiles, 1:1 scans, or fallback
+        // from a failed area shrink) outside Type 3 glyphs, crop to the visible source rectangle
+        // before expanding to RGBA so a 512x512 tile of a 300 DPI scan does not allocate 35 MiB.
+        if (!needs_resize || area) && !self.in_type3_glyph {
+            let Some(rect) = visible_raster_rect(cur_transform, (source_width, source_height), canvas)
+            else {
+                return;
+            };
+            let (crop_w, crop_h) = (rect.2 - rect.0, rect.3 - rect.1);
+            let Some(rgba_data) = expand_rect_to_premul_rgba(&image_data, alpha_data.as_ref(), rect)
+            else {
+                log::warn!(
+                    "Image RGBA buffer could not be allocated or exceeded limits and the image was skipped"
+                );
+                return;
+            };
+            let pixmap = Pixmap::from_parts_with_opacity(
+                bytemuck::cast_vec(rgba_data),
+                crop_w as u16,
+                crop_h as u16,
+                may_have_transparency,
+            );
+            let draw_transform =
+                cur_transform * Affine::translate((f64::from(rect.0), f64::from(rect.1)));
+            self.draw_pixmap(Arc::new(pixmap), quality, draw_transform);
+            return;
+        }
 
         // PdfCraft patch (#624): a minified image with a soft mask that is neither interpolated nor
         // area-averaged (a Type 3 glyph image, or a source wider than MAX_RESAMPLING_SOURCE_SIDE)
         // is nearest-sampled straight into premultiplied target RGBA. That skips the
-        // full-resolution RGBA copy below and the premultiply pass after it. PdfCraft patch: an
-        // area-averaged one (a stencil's ink, or an image under its mask) skips them too, and is
-        // premultiplied a source row at a time as it is averaged (`area_shrink_premultiplied`).
+        // full-resolution RGBA copy below and the premultiply pass after it.
         let direct = match &alpha_data {
             Some(alpha) if needs_resize && !interpolate && !area => nearest_premultiplied_rgba(
                 &image_data,
@@ -1495,15 +1819,9 @@ impl Renderer {
                 (source_width, source_height),
                 (new_width, new_height),
             ),
-            Some(alpha) if needs_resize && area => area_shrink_premultiplied(
-                &image_data,
-                &alpha.data,
-                (source_width, source_height),
-                (new_width, new_height),
-            ),
             _ => None,
         };
-        let mut premultiplied = direct.is_some();
+        let premultiplied = direct.is_some();
         // Preserve the single-channel/RGB fast paths. With alpha, expand directly to RGBA;
         // every source and alpha length was validated before zipping or allocating.
         let (data, format) = match (direct, image_data, alpha_data) {
@@ -1546,18 +1864,6 @@ impl Renderer {
         };
         let (data, mut img_width, mut img_height) = if premultiplied {
             (data, new_width, new_height)
-        } else if needs_resize && area {
-            let data = if matches!(format, ImagePixelFormat::Rgba) {
-                // Averaging straight colours would bleed the colour of transparent samples into
-                // their neighbours; premultiplied colours count each by its coverage.
-                let mut owned = data.into_owned();
-                premultiply_rgba(&mut owned);
-                premultiplied = true;
-                ImageBytes::Owned(owned)
-            } else {
-                data
-            };
-            area_resize(data, (source_width, source_height), (new_width, new_height), format)
         } else if needs_resize {
             self.resize_image_data(
                 data,
@@ -1610,28 +1916,14 @@ impl Renderer {
         // Type 3 glyphs get a transparent two-pixel frame for interpolation. Check the padded
         // RGBA allocation and u16 dimensions too, before narrowing or growing either side.
         if self.in_type3_glyph {
-            let (Some(width), Some(height)) = (img_width.checked_add(4), img_height.checked_add(4))
+            let Some((padded, width, height)) =
+                pad_type3_glyph_rgba(rgba_data, img_width, img_height)
             else {
-                return;
-            };
-            let Some(len) = image_byte_len(width, height, 4, MAX_IMAGE_PIXELS) else {
                 log::warn!(
-                    "Image glyph padding exceeded its buffer limit and the image was skipped"
+                    "Image glyph padding exceeded its buffer limit or could not be allocated; image skipped"
                 );
                 return;
             };
-            let Some(mut padded) = image_buffer(len) else {
-                log::warn!("Image glyph padding could not be allocated and the image was skipped");
-                return;
-            };
-            let row_len = width as usize * 4; // Checked RGBA length above bounds every row.
-            padded.resize(row_len * 2, 0);
-            for row in rgba_data.chunks_exact(img_width as usize * 4) {
-                padded.extend([0; 8]);
-                padded.extend_from_slice(row);
-                padded.extend([0; 8]);
-            }
-            padded.resize(len, 0);
             (img_width, img_height) = (width, height);
             additional_transform *= Affine::translate((-2.0, -2.0));
             may_have_transparency = true;
@@ -1650,6 +1942,234 @@ impl Renderer {
             Some((w, h, draw)) if (img_width, img_height) == (w, h) => draw,
             _ => cur_transform * additional_transform,
         };
+        self.draw_pixmap(Arc::new(pixmap), quality, draw_transform);
+    }
+
+    /// mPDF patch: draw a solid-color stencil mask directly from its 1-channel alpha buffer without
+    /// allocating a full-resolution 3-channel RGB fill buffer (saving ~26 MiB per 300 DPI A4
+    /// 1-bit CCITT/JBIG2 scan and shrinking 1 channel instead of 4).
+    fn draw_solid_stencil(&mut self, color: [u8; 3], stencil: LumaData) {
+        let cur_transform = *self.ctx.transform();
+        let (x_scale, y_scale) = {
+            let (x, y) = x_y_advances(&cur_transform);
+            (x.length() as f32, y.length() as f32)
+        };
+        if !cur_transform.as_coeffs().iter().all(|v| v.is_finite())
+            || !x_scale.is_finite()
+            || !y_scale.is_finite()
+            || x_scale <= 0.0
+            || y_scale <= 0.0
+        {
+            log::warn!("Stencil mask has an invalid transform and was skipped");
+            return;
+        }
+        let (source_width, source_height) = (stencil.width, stencil.height);
+        let data_len = stencil.data.len();
+        if source_byte_len(source_width, source_height, 1, MAX_IMAGE_PIXELS) != Some(data_len) {
+            log::warn!("Stencil mask has invalid or over-limit dimensions/data and was skipped");
+            return;
+        }
+        let interpolate = stencil.interpolate;
+        let requested_resize = x_scale < 1.0 || y_scale < 1.0;
+        let area = !interpolate
+            && requested_resize
+            && !self.in_type3_glyph
+            && source_width.max(source_height) <= MAX_RESAMPLING_SOURCE_SIDE;
+        let mut quality = if interpolate {
+            ImageQuality::Medium
+        } else {
+            ImageQuality::Low
+        };
+        let (new_width, new_height) = match image_resampling_size(
+            source_width,
+            source_height,
+            1,
+            data_len,
+            x_scale,
+            y_scale,
+            MAX_IMAGE_PIXELS,
+            interpolate,
+        ) {
+            Some(target) => target,
+            None => {
+                if image_byte_len(source_width, source_height, 4, MAX_IMAGE_PIXELS).is_none() {
+                    log::warn!(
+                        "Stencil resampling exceeded its buffer limit and the original resolution cannot fit the backend; image skipped"
+                    );
+                    return;
+                }
+                (source_width, source_height)
+            }
+        };
+        if requested_resize && self.in_type3_glyph && interpolate {
+            quality = ImageQuality::High;
+        }
+        if !interpolate
+            && !self.in_type3_glyph
+            && (x_scale > SMOOTHED_IMAGE_SCALE || y_scale > SMOOTHED_IMAGE_SCALE)
+            && source_width.min(source_height) >= SMOOTHED_IMAGE_SIDE
+        {
+            quality = ImageQuality::Medium;
+        }
+        let snapped = if (interpolate || area)
+            && requested_resize
+            && !self.in_type3_glyph
+            && (new_width, new_height) != (source_width, source_height)
+        {
+            snap_minified_image(&cur_transform, (source_width, source_height), (new_width, new_height))
+        } else {
+            None
+        };
+        let (new_width, new_height) = snapped.map_or((new_width, new_height), |s| (s.0, s.1));
+        let (new_width, new_height) = if area {
+            (new_width.min(source_width), new_height.min(source_height))
+        } else {
+            (new_width, new_height)
+        };
+        let needs_resize = (new_width, new_height) != (source_width, source_height);
+        let canvas = (self.ctx.width(), self.ctx.height());
+        let lut: [[u8; 4]; 256] =
+            std::array::from_fn(|a| premul_rgba_pixel(color, a as u8));
+
+        // Fast path 1: area-averaged 1-channel shrink restricted to the visible tile rectangle.
+        if needs_resize && area && !self.in_type3_glyph {
+            let target_transform = match snapped {
+                Some((w, h, draw)) if (new_width, new_height) == (w, h) => draw,
+                _ => {
+                    cur_transform
+                        * Affine::scale_non_uniform(
+                            source_width as f64 / new_width as f64,
+                            source_height as f64 / new_height as f64,
+                        )
+                }
+            };
+            let Some(rect) = visible_raster_rect(target_transform, (new_width, new_height), canvas)
+            else {
+                return;
+            };
+            let (crop_w, crop_h) = (rect.2 - rect.0, rect.3 - rect.1);
+            if let Some(shrunk_alpha) = area_shrink_rect::<1>(
+                stencil.data.as_slice(),
+                (source_width, source_height),
+                (new_width, new_height),
+                rect,
+            ) && let Some(rgba_data) =
+                expand_stencil_rect_to_rgba(&shrunk_alpha, crop_w, (0, 0, crop_w, crop_h), &lut)
+            {
+                let pixmap = Pixmap::from_parts_with_opacity(
+                    bytemuck::cast_vec(rgba_data),
+                    crop_w as u16,
+                    crop_h as u16,
+                    true,
+                );
+                let draw_transform =
+                    target_transform * Affine::translate((f64::from(rect.0), f64::from(rect.1)));
+                self.draw_pixmap(Arc::new(pixmap), quality, draw_transform);
+                return;
+            }
+            log::warn!(
+                "Stencil area shrink failed or exceeded its buffer limit; falling back to source data"
+            );
+        }
+
+        // Fast path 2: zoomed-in or 1:1 stencil (or fallback from failed area shrink), cropped to
+        // the visible source rectangle.
+        if (!needs_resize || area) && !self.in_type3_glyph {
+            let Some(rect) = visible_raster_rect(cur_transform, (source_width, source_height), canvas)
+            else {
+                return;
+            };
+            let (crop_w, crop_h) = (rect.2 - rect.0, rect.3 - rect.1);
+            let Some(rgba_data) =
+                expand_stencil_rect_to_rgba(stencil.data.as_slice(), source_width, rect, &lut)
+            else {
+                log::warn!("Stencil RGBA buffer could not be allocated and the image was skipped");
+                return;
+            };
+            let pixmap = Pixmap::from_parts_with_opacity(
+                bytemuck::cast_vec(rgba_data),
+                crop_w as u16,
+                crop_h as u16,
+                true,
+            );
+            let draw_transform =
+                cur_transform * Affine::translate((f64::from(rect.0), f64::from(rect.1)));
+            self.draw_pixmap(Arc::new(pixmap), quality, draw_transform);
+            return;
+        }
+
+        // Remaining cases: interpolated / nearest resize or Type 3 glyph stencils (1-channel resize).
+        let (alpha_bytes, mut img_width, mut img_height) = if needs_resize {
+            self.resize_image_data(
+                ImageBytes::Shared(stencil.data),
+                source_width,
+                source_height,
+                new_width,
+                new_height,
+                ImagePixelFormat::Luma,
+                interpolate,
+            )
+        } else {
+            (ImageBytes::Shared(stencil.data), source_width, source_height)
+        };
+        let base_transform = match snapped {
+            Some((w, h, draw)) if (img_width, img_height) == (w, h) => draw,
+            _ => {
+                cur_transform
+                    * Affine::scale_non_uniform(
+                        source_width as f64 / img_width as f64,
+                        source_height as f64 / img_height as f64,
+                    )
+            }
+        };
+        if !self.in_type3_glyph {
+            let Some(rect) = visible_raster_rect(base_transform, (img_width, img_height), canvas)
+            else {
+                return;
+            };
+            let (crop_w, crop_h) = (rect.2 - rect.0, rect.3 - rect.1);
+            let Some(rgba_data) =
+                expand_stencil_rect_to_rgba(alpha_bytes.as_slice(), img_width, rect, &lut)
+            else {
+                log::warn!("Stencil RGBA buffer could not be allocated and the image was skipped");
+                return;
+            };
+            let pixmap = Pixmap::from_parts_with_opacity(
+                bytemuck::cast_vec(rgba_data),
+                crop_w as u16,
+                crop_h as u16,
+                true,
+            );
+            let draw_transform =
+                base_transform * Affine::translate((f64::from(rect.0), f64::from(rect.1)));
+            self.draw_pixmap(Arc::new(pixmap), quality, draw_transform);
+            return;
+        }
+        let Some(rgba_data) = expand_stencil_rect_to_rgba(
+            alpha_bytes.as_slice(),
+            img_width,
+            (0, 0, img_width, img_height),
+            &lut,
+        ) else {
+            log::warn!("Stencil RGBA buffer could not be allocated and the image was skipped");
+            return;
+        };
+        let Some((padded, width, height)) =
+            pad_type3_glyph_rgba(rgba_data, img_width, img_height)
+        else {
+            log::warn!(
+                "Stencil glyph padding exceeded its buffer limit or could not be allocated; image skipped"
+            );
+            return;
+        };
+        (img_width, img_height) = (width, height);
+        let draw_transform = base_transform * Affine::translate((-2.0, -2.0));
+        let pixmap = Pixmap::from_parts_with_opacity(
+            bytemuck::cast_vec(padded),
+            img_width as u16,
+            img_height as u16,
+            true,
+        );
         self.draw_pixmap(Arc::new(pixmap), quality, draw_transform);
     }
 
@@ -2321,14 +2841,7 @@ impl<'a> Device<'a> for Renderer {
                         match paint {
                             Paint::Color(c) => {
                                 let color = c.to_rgba().to_rgba8();
-                                let (rgb_bytes, alpha) = (
-                                    stencil
-                                        .data
-                                        .iter()
-                                        .flat_map(|_| [color[0], color[1], color[2]])
-                                        .collect::<Vec<u8>>(),
-                                    color[3],
-                                );
+                                let alpha = color[3];
 
                                 let blend_mode = self.ctx.blend_mode();
                                 let push_layer =
@@ -2346,14 +2859,7 @@ impl<'a> Device<'a> for Renderer {
                                 let old_rule = *self.ctx.fill_rule();
                                 self.ctx.set_fill_rule(Fill::NonZero);
 
-                                let rgb_data = ImageData::Rgb(RgbData {
-                                    data: Arc::new(rgb_bytes),
-                                    width: stencil.width,
-                                    height: stencil.height,
-                                    interpolate: stencil.interpolate,
-                                    scale_factors: stencil.scale_factors,
-                                });
-                                self.draw_image(rgb_data, Some(stencil));
+                                self.draw_solid_stencil([color[0], color[1], color[2]], stencil);
 
                                 if push_layer {
                                     self.ctx.pop_layer();
@@ -2368,24 +2874,18 @@ impl<'a> Device<'a> for Renderer {
                                     stencil.width as f64,
                                     stencil.height as f64,
                                 );
-                                let Some(len) = source_byte_len(
+                                if source_byte_len(
                                     stencil.width,
                                     stencil.height,
-                                    3,
+                                    1,
                                     MAX_IMAGE_PIXELS,
-                                ) else {
+                                ) != Some(stencil.data.len())
+                                {
                                     log::warn!(
                                         "Stencil mask dimensions exceeded the buffer limit; image skipped"
                                     );
                                     return;
-                                };
-                                let Some(mut white) = image_buffer(len) else {
-                                    log::warn!(
-                                        "Stencil mask buffer could not be allocated; image skipped"
-                                    );
-                                    return;
-                                };
-                                white.resize(len, 255);
+                                }
                                 // PdfCraft patch (30): under a clip of the stencil's device
                                 // rectangle, the pattern is painted into a layer of its own and
                                 // cut to the stencil by a layer holding the stencil, composited
@@ -2446,16 +2946,7 @@ impl<'a> Device<'a> for Renderer {
                                 // a glyph's image rules (nearest shrink, padded frame) are for
                                 // the glyph's own images.
                                 let in_type3_glyph = std::mem::replace(&mut self.in_type3_glyph, false);
-                                self.draw_image(
-                                    ImageData::Rgb(RgbData {
-                                        data: Arc::new(white),
-                                        width: stencil.width,
-                                        height: stencil.height,
-                                        interpolate: stencil.interpolate,
-                                        scale_factors: stencil.scale_factors,
-                                    }),
-                                    Some(stencil),
-                                );
+                                self.draw_solid_stencil([255, 255, 255], stencil);
                                 self.in_type3_glyph = in_type3_glyph;
                                 self.ctx.pop_layer();
                                 self.ctx.set_blend_mode(paint_blend);
@@ -3429,5 +3920,69 @@ mod area_shrink_tests {
         assert_eq!(area_shrink::<1>(&data, (4, 4), (0, 2)), None, "an empty side");
         assert_eq!(area_shrink::<1>(&data[1..], (4, 4), (2, 2)), None, "data shorter than the source");
         assert_eq!(area_shrink::<3>(&data, (4, 4), (2, 2)), None, "data of another channel count");
+    }
+
+    #[test]
+    fn premul_u8_matches_alpha_color_for_all_256x256_pairs() {
+        for c in 0..=255u8 {
+            for a in 0..=255u8 {
+                let want = super::AlphaColor::from_rgba8(c, c, c, a)
+                    .premultiply()
+                    .to_rgba8()
+                    .to_u8_array();
+                assert_eq!(
+                    super::premul_rgba_pixel([c, c, c], a),
+                    want,
+                    "mismatch for c={c}, a={a}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn area_shrink_rect_matches_full_shrink_bit_for_bit() {
+        let (sw, sh) = (29u32, 23u32);
+        let (tw, th) = (11u32, 9u32);
+        let luma = noise((sw * sh) as usize, 11);
+        let rgb = noise((sw * sh * 3) as usize, 12);
+        let alpha = noise((sw * sh) as usize, 13);
+
+        let full_luma = area_shrink::<1>(&luma, (sw, sh), (tw, th)).unwrap();
+        let full_rgb = area_shrink::<3>(&rgb, (sw, sh), (tw, th)).unwrap();
+        let rgb_img = ImageData::Rgb(RgbData {
+            data: Arc::new(rgb.clone()),
+            width: sw,
+            height: sh,
+            interpolate: false,
+            scale_factors: (1.0, 1.0),
+        });
+        let full_premul = area_shrink_premultiplied(&rgb_img, &alpha, (sw, sh), (tw, th)).unwrap();
+
+        let slice_rect = |full: &[u8], n: usize, (x0, y0, x1, y1): (u32, u32, u32, u32)| -> Vec<u8> {
+            let mut out = Vec::new();
+            for y in y0..y1 {
+                let row = y as usize * tw as usize * n;
+                out.extend_from_slice(&full[row + x0 as usize * n..row + x1 as usize * n]);
+            }
+            out
+        };
+
+        for rect in [(0, 0, 5, 4), (5, 0, tw, 4), (0, 4, 5, th), (5, 4, tw, th), (3, 2, 8, 7)] {
+            assert_eq!(
+                super::area_shrink_rect::<1>(&luma, (sw, sh), (tw, th), rect).unwrap(),
+                slice_rect(&full_luma, 1, rect),
+                "luma rect {rect:?}"
+            );
+            assert_eq!(
+                super::area_shrink_rect::<3>(&rgb, (sw, sh), (tw, th), rect).unwrap(),
+                slice_rect(&full_rgb, 3, rect),
+                "rgb rect {rect:?}"
+            );
+            assert_eq!(
+                super::area_shrink_premultiplied_rect(&rgb_img, &alpha, (sw, sh), (tw, th), rect).unwrap(),
+                slice_rect(&full_premul, 4, rect),
+                "premul rect {rect:?}"
+            );
+        }
     }
 }
