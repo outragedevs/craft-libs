@@ -90,6 +90,15 @@ impl<'a> RenderCache<'a> {
             outline_cache: Rc::new(RefCell::new(HashMap::new())),
         }
     }
+
+    /// Create a render cache sharing decoded images and parsed PDF objects with other worker
+    /// threads through `shared`, while keeping thread-local font and glyph outline caches private.
+    pub fn with_shared(shared: &hayro_interpret::SharedInterpreterCache) -> Self {
+        Self {
+            interpreter_cache: InterpreterCache::with_shared(shared),
+            outline_cache: Rc::new(RefCell::new(HashMap::new())),
+        }
+    }
 }
 
 /// PdfCraft patch: replacement colours for the "reading colours" view setting (Acrobat's

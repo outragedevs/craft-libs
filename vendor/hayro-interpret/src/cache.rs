@@ -3,10 +3,13 @@ use crate::{InterpreterWarning, WarningSinkFn};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Null, ObjRef, Object, Stream};
 use kurbo::Affine;
 use std::any::Any;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Cap on [`Cache`] entries so long-lived shared caches cannot grow without bound on huge PDFs.
+const MAX_OBJECT_CACHE_ENTRIES: usize = 4096;
 
 type CacheMap = HashMap<u128, Option<Box<dyn Any + Send + Sync>>>;
 /// The objects read from a document, by key. PdfCraft patch (48): the second field counts the
@@ -56,7 +59,9 @@ impl Cache {
         id: u128,
         f: impl FnOnce() -> Option<T>,
     ) -> Option<T> {
-        let mut locked = self.0.lock().unwrap();
+        let Ok(mut locked) = self.0.lock() else {
+            return f();
+        };
 
         // We can't use `get_or_insert_with` here, because if the closure makes another access to the
         // cache, we end up with a deadlock.
@@ -68,11 +73,16 @@ impl Cache {
             Entry::Vacant(_) => {
                 drop(locked);
                 let val = f();
-                self.0.lock().unwrap().insert(
-                    id,
-                    val.clone()
-                        .map(|val| Box::new(val) as Box<dyn Any + Send + Sync>),
-                );
+                if let Ok(mut locked) = self.0.lock() {
+                    if locked.len() >= MAX_OBJECT_CACHE_ENTRIES && !locked.contains_key(&id) {
+                        locked.clear();
+                    }
+                    locked.insert(
+                        id,
+                        val.clone()
+                            .map(|val| Box::new(val) as Box<dyn Any + Send + Sync>),
+                    );
+                }
 
                 val
             }
@@ -80,12 +90,12 @@ impl Cache {
     }
 }
 
-/// PdfCraft patch: a byte-budgeted cache of decoded images, keyed by everything a decode reads
-/// ([`DecodedImageKey`]). Image-heavy pages decode thousands of images; without this every tile
-/// and every scale decodes them all again. Entries hold owned pixels, so a hit never changes
-/// them; when an insert would pass the budget the whole map is dropped (a fresh epoch), which
-/// only costs re-decoding, and an image larger than the whole budget is never kept. The budget
-/// caps memory per interpreter cache. A poisoned lock decodes without the cache.
+/// PdfCraft patch: a byte-budgeted LRU cache of decoded images, keyed by everything a decode reads
+/// ([`DecodedImageKey`]). Image-heavy pages decode thousands of images; without this every tile,
+/// preview and scale decodes them all again. Entries hold shared `Arc` pixel buffers so hits are
+/// zero-copy; when an insert would pass the budget the least-recently-used entries are evicted
+/// until it fits, and an image larger than the whole budget is never kept. A poisoned lock decodes
+/// without the cache.
 ///
 /// PdfCraft patch (91): a decode that fails is kept too, as the warnings it reported, so an
 /// image drawn again and again that doesn't decode (damaged data, a JPX or JBIG2 stream its
@@ -100,9 +110,6 @@ impl Cache {
 #[derive(Clone)]
 pub(crate) struct DecodedImageCache {
     inner: Arc<Mutex<DecodedImageCacheInner>>,
-    /// Whether the render this handle serves is a preview (`InterpreterSettings::preview`).
-    /// Part of every key, so a preview's entries are never handed to a final render.
-    pub(crate) preview: bool,
 }
 
 /// PdfCraft patch: what a decoded image depends on. Two images share an entry only when all of
@@ -114,11 +121,14 @@ pub(crate) struct DecodedImageCache {
 /// - the dictionary's bytes (`dict_hash`: `/Decode`, `/ColorSpace`, `/SMask`, `/Mask`,
 ///   `/BitsPerComponent`, filters, …) and its object (`obj`: the decryption key depends on it);
 /// - whether it is decoded as a mask, a stencil mask, raster or mask output, interpolation,
-///   the decode target size (only for an image a JPX stream decodes, which is the only
-///   decode that reads it: PdfCraft patch 32), and preview or final quality;
+///   and the decode target size (only for an image a JPX stream decodes, which is the only
+///   decode that reads it: PdfCraft patch 32, or a large soft mask's size bucket);
 /// - the default colour space drawn in place of the image's device space, if any (the cache
 ///   key of its object, PdfCraft patch 38): the same image can be drawn by resources with a
 ///   `/DefaultRGB` and by resources without one.
+///
+/// Previews and final renders decode identically for the same key (preview filtering happens
+/// before decoding in the renderer), so they share entries instead of decoding twice.
 ///
 /// A transfer function (graphics state `/TR`) also changes the pixels and has no cheap key, so
 /// an image drawn under one is not cached; neither is an inline image, whose dictionary lives in
@@ -135,7 +145,6 @@ pub(crate) struct DecodedImageKey {
     pub(crate) interpolate: bool,
     pub(crate) default_space: Option<u128>,
     pub(crate) target: Option<(u32, u32)>,
-    pub(crate) preview: bool,
     /// PdfCraft patch (82): the size a soft mask far larger than where it is drawn was averaged
     /// down to (`ImageXObject::decoded_soft_mask`), `None` for a mask kept at its own size.
     pub(crate) shrunk_to: Option<(u32, u32)>,
@@ -193,9 +202,18 @@ fn warnings_in(bits: u8) -> impl Iterator<Item = InterpreterWarning> {
     .filter(move |warning| bits & warning_bit(*warning) != 0)
 }
 
+struct CacheSlot {
+    entry: DecodedEntry,
+    bytes: usize,
+    tick: u64,
+}
+
 #[derive(Default)]
 struct DecodedImageCacheInner {
-    map: HashMap<DecodedImageKey, DecodedEntry>,
+    map: HashMap<DecodedImageKey, CacheSlot>,
+    /// Least-recently-used index ordered by monotonic access tick.
+    lru: BTreeMap<u64, DecodedImageKey>,
+    next_tick: u64,
     bytes: usize,
     /// PdfCraft patch (32): how many keyed decodes ran (cache misses).
     decodes: usize,
@@ -203,11 +221,66 @@ struct DecodedImageCacheInner {
     mask_decodes: usize,
 }
 
+impl DecodedImageCacheInner {
+    fn bump_tick(&mut self) -> u64 {
+        if let Some(next) = self.next_tick.checked_add(1) {
+            self.next_tick = next;
+            next
+        } else {
+            // Re-pack ticks in LRU order if a u64 counter ever wrapped.
+            let ordered: Vec<DecodedImageKey> = self.lru.values().copied().collect();
+            self.lru.clear();
+            self.next_tick = 0;
+            for key in ordered {
+                if let Some(slot) = self.map.get_mut(&key) {
+                    self.next_tick += 1;
+                    slot.tick = self.next_tick;
+                    self.lru.insert(self.next_tick, key);
+                }
+            }
+            self.next_tick += 1;
+            self.next_tick
+        }
+    }
+
+    fn touch(&mut self, key: DecodedImageKey) {
+        let Some(old_tick) = self.map.get(&key).map(|slot| slot.tick) else {
+            return;
+        };
+        let tick = self.bump_tick();
+        self.lru.remove(&old_tick);
+        if let Some(slot) = self.map.get_mut(&key) {
+            slot.tick = tick;
+            self.lru.insert(tick, key);
+        }
+    }
+
+    fn insert_lru(&mut self, key: DecodedImageKey, entry: DecodedEntry, size: usize, budget: usize) {
+        if let Some(old) = self.map.remove(&key) {
+            self.lru.remove(&old.tick);
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        while self.bytes.saturating_add(size) > budget {
+            let Some((_, victim)) = self.lru.pop_first() else {
+                self.map.clear();
+                self.bytes = 0;
+                break;
+            };
+            if let Some(evicted) = self.map.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        let tick = self.bump_tick();
+        self.bytes = self.bytes.saturating_add(size);
+        self.lru.insert(tick, key);
+        self.map.insert(key, CacheSlot { entry, bytes: size, tick });
+    }
+}
+
 impl DecodedImageCache {
     pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(DecodedImageCacheInner::default())),
-            preview: false,
         }
     }
 
@@ -226,14 +299,6 @@ impl DecodedImageCache {
             .unwrap_or(0)
     }
 
-    /// The same cache, for a preview (`true`) or a final render.
-    pub(crate) fn for_render(&self, preview: bool) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            preview,
-        }
-    }
-
     /// The decoded image for `key`, from the cache or from `f`, which decodes reporting its
     /// warnings to the sink it is handed. `None` as the key decodes without the cache.
     /// PdfCraft patch (91): `sink` gets the warnings of the decode, or those of the failed
@@ -247,14 +312,22 @@ impl DecodedImageCache {
         f: impl FnOnce(&WarningSinkFn) -> Option<T>,
     ) -> Option<T> {
         let Some(key) = key else { return f(sink) };
-        // Fast path: a hit clones the pixels without decoding, and a kept failure reports its
-        // warnings again without decoding.
+        // Fast path: a hit clones the handle (Arc refcount bump for pixel buffers) and touches
+        // LRU order; a kept failure reports its warnings again without decoding.
         let hit = match self.inner.lock() {
-            Ok(locked) => match locked.map.get(&key) {
-                Some(DecodedEntry::Decoded(val)) => val.downcast_ref::<T>().cloned().map(Ok),
-                Some(DecodedEntry::Failed(bits)) => Some(Err(*bits)),
-                None => None,
-            },
+            Ok(mut locked) => {
+                let found = match locked.map.get(&key) {
+                    Some(slot) => match &slot.entry {
+                        DecodedEntry::Decoded(val) => val.downcast_ref::<T>().cloned().map(Ok),
+                        DecodedEntry::Failed(bits) => Some(Err(*bits)),
+                    },
+                    None => None,
+                };
+                if found.is_some() {
+                    locked.touch(key);
+                }
+                found
+            }
             // A thread panicked while holding the lock: decode without the cache.
             Err(_) => return f(sink),
         };
@@ -287,14 +360,24 @@ impl DecodedImageCache {
             locked.mask_decodes = locked.mask_decodes.saturating_add(1);
         }
         // Another thread may have decoded it meanwhile: keep the first copy.
-        match locked.map.get(&key) {
-            Some(DecodedEntry::Decoded(existing)) => {
-                if let Some(existing) = existing.downcast_ref::<T>() {
-                    return Some(existing.clone());
-                }
+        let existing = match locked.map.get(&key) {
+            Some(slot) => match &slot.entry {
+                DecodedEntry::Decoded(existing) => existing.downcast_ref::<T>().cloned().map(Ok),
+                DecodedEntry::Failed(_) if val.is_none() => Some(Err(())),
+                _ => None,
+            },
+            None => None,
+        };
+        match existing {
+            Some(Ok(existing)) => {
+                locked.touch(key);
+                return Some(existing);
             }
-            Some(DecodedEntry::Failed(_)) if val.is_none() => return None,
-            _ => {}
+            Some(Err(())) => {
+                locked.touch(key);
+                return None;
+            }
+            None => {}
         }
         let truncated = reported & warning_bit(InterpreterWarning::ContentTruncated) != 0;
         let size = match &val {
@@ -309,20 +392,13 @@ impl DecodedImageCache {
         if size > budget {
             return val;
         }
-        if locked.bytes.saturating_add(size) > budget {
-            locked.map.clear();
-            locked.bytes = 0;
-        }
         let entry = match &val {
             Some(val) => DecodedEntry::Decoded(Box::new(val.clone())),
             // Here only when a limit of its stream refused the mask that left it out (above).
             None if truncated => DecodedEntry::Failed(reported | STREAM_LIMITED),
             None => DecodedEntry::Failed(reported),
         };
-        // An entry replaced (a failure another thread kept) isn't given back: the budget
-        // errs towards a fresh epoch.
-        locked.bytes = locked.bytes.saturating_add(size);
-        locked.map.insert(key, entry);
+        locked.insert_lru(key, entry, size, budget);
         val
     }
 }
@@ -434,5 +510,97 @@ impl CacheKey for Affine {
 impl CacheKey for u128 {
     fn cache_key(&self) -> u128 {
         hash128(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(id: usize) -> DecodedImageKey {
+        DecodedImageKey {
+            mask_output: false,
+            dict_at: id,
+            dict_len: 16,
+            dict_hash: id as u128,
+            obj: Some((id as i32, 0)),
+            is_mask: false,
+            is_stencil_mask: false,
+            interpolate: false,
+            default_space: None,
+            target: None,
+            shrunk_to: None,
+        }
+    }
+
+    #[test]
+    fn decoded_image_cache_lru_evicts_least_recently_used_and_preserves_mru() {
+        let cache = DecodedImageCache::new();
+        let sink: WarningSinkFn = Arc::new(|_| {});
+        let budget = 200;
+
+        let make = |fill: u8| Arc::new(vec![fill; 100]);
+
+        let a1 = cache
+            .get_or_insert_with(Some(key(1)), budget, |v: &Arc<Vec<u8>>| v.len(), &sink, |_| {
+                Some(make(1))
+            })
+            .unwrap();
+        let _b1 = cache
+            .get_or_insert_with(Some(key(2)), budget, |v: &Arc<Vec<u8>>| v.len(), &sink, |_| {
+                Some(make(2))
+            })
+            .unwrap();
+        assert_eq!(cache.decodes(), 2);
+
+        // Touch A so B becomes the least-recently-used entry.
+        let a2 = cache
+            .get_or_insert_with(Some(key(1)), budget, |v: &Arc<Vec<u8>>| v.len(), &sink, |_| {
+                panic!("A must hit cache")
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2), "cache hit must reuse the Arc buffer without copying");
+        assert_eq!(cache.decodes(), 2);
+
+        // Insert C (100 bytes): must evict B, keeping A and C.
+        let _c1 = cache
+            .get_or_insert_with(Some(key(3)), budget, |v: &Arc<Vec<u8>>| v.len(), &sink, |_| {
+                Some(make(3))
+            })
+            .unwrap();
+        assert_eq!(cache.decodes(), 3);
+
+        // A and C must both still hit without re-decoding.
+        let a3 = cache
+            .get_or_insert_with(Some(key(1)), budget, |v: &Arc<Vec<u8>>| v.len(), &sink, |_| {
+                panic!("MRU entry A must survive eviction")
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&a1, &a3));
+        let _c2 = cache
+            .get_or_insert_with(Some(key(3)), budget, |v: &Arc<Vec<u8>>| v.len(), &sink, |_| {
+                panic!("newly inserted C must stay cached")
+            })
+            .unwrap();
+        assert_eq!(cache.decodes(), 3);
+
+        // B was evicted and now misses.
+        let _b2 = cache
+            .get_or_insert_with(Some(key(2)), budget, |v: &Arc<Vec<u8>>| v.len(), &sink, |_| {
+                Some(make(2))
+            })
+            .unwrap();
+        assert_eq!(cache.decodes(), 4);
+    }
+
+    #[test]
+    fn object_cache_is_bounded_at_max_entries() {
+        let cache = Cache::new();
+        for i in 0..(MAX_OBJECT_CACHE_ENTRIES + 10) {
+            let v = cache.get_or_insert_with(i as u128, || Some(i));
+            assert_eq!(v, Some(i));
+        }
+        let len = cache.0.lock().unwrap().len();
+        assert!(len <= MAX_OBJECT_CACHE_ENTRIES, "object cache grew to {len}");
     }
 }

@@ -695,7 +695,7 @@ impl<'a> ImageXObject<'a> {
             return decode_mask(self, target_dimension);
         };
         cache.get_or_insert_with(
-            self.decode_key(cache, true, target_dimension),
+            self.decode_key(true, target_dimension),
             MAX_DECODED_IMAGE_BYTES,
             decoded_mask_size,
             &self.warning_sink,
@@ -720,7 +720,7 @@ impl<'a> ImageXObject<'a> {
             return decode_raster(self, target_dimension);
         };
         cache.get_or_insert_with(
-            self.decode_key(cache, false, target_dimension),
+            self.decode_key(false, target_dimension),
             MAX_DECODED_IMAGE_BYTES,
             decoded_raster_size,
             &self.warning_sink,
@@ -733,7 +733,6 @@ impl<'a> ImageXObject<'a> {
     /// of them can't be keyed cheaply (a transfer function): such a decode isn't cached.
     pub(crate) fn decode_key(
         &self,
-        cache: &DecodedImageCache,
         mask_output: bool,
         target_dimension: Option<(u32, u32)>,
     ) -> Option<DecodedImageKey> {
@@ -761,7 +760,6 @@ impl<'a> ImageXObject<'a> {
             } else {
                 None
             },
-            preview: cache.preview,
             shrunk_to: None,
         })
     }
@@ -804,7 +802,7 @@ impl<'a> ImageXObject<'a> {
         let Some(cache) = &self.decoded_cache else {
             return from_full(self, to);
         };
-        let key = |to| self.decode_key(cache, true, target_dimension).map(|key| DecodedImageKey { shrunk_to: Some(to), ..key });
+        let key = |to| self.decode_key(true, target_dimension).map(|key| DecodedImageKey { shrunk_to: Some(to), ..key });
         // One image drawn at several sizes (rotated and scaled copies on one slide) needs the
         // mask at several sizes. Each comes from one intermediate averaged-down mask, cached at
         // most `SOFT_MASK_INTERMEDIATE` on a side, so the full mask is decoded once, not once per
@@ -941,7 +939,7 @@ fn shrink_luma(luma: LumaData, to: (u32, u32)) -> Option<LumaData> {
         }
     }
     let data = sums.iter().zip(&counts).map(|(&sum, &count)| if count == 0 { 0 } else { (sum / u64::from(count)) as u8 }).collect();
-    Some(LumaData { data, width: to.0, height: to.1, ..luma })
+    Some(LumaData { data: Arc::new(data), width: to.0, height: to.1, ..luma })
 }
 
 /// PdfCraft patch (82): `luma` averaged down to `to`, but never to more samples than it has on a
@@ -1173,7 +1171,7 @@ fn decode_mask(
 
     Some(DecodedMask {
         luma: LumaData {
-            data,
+            data: Arc::new(data),
             width: ctx.width,
             height,
             interpolate: obj.interpolate,
@@ -1225,7 +1223,7 @@ fn decode_raster(
 
         if ctx.color_space.is_device_gray() {
             Some(ImageData::Luma(LumaData {
-                data: core::mem::take(&mut ctx.decoded.data).into_owned(),
+                data: Arc::new(core::mem::take(&mut ctx.decoded.data).into_owned()),
                 width: ctx.width,
                 height,
                 interpolate: obj.interpolate,
@@ -1236,7 +1234,7 @@ fn decode_raster(
             // of the image's size (`fix_image_length` made them whole rows).
             rgb_moved = true;
             Some(ImageData::Rgb(RgbData {
-                data: core::mem::take(&mut ctx.decoded.data).into_owned(),
+                data: Arc::new(core::mem::take(&mut ctx.decoded.data).into_owned()),
                 width: ctx.width,
                 height,
                 interpolate: obj.interpolate,
@@ -1248,7 +1246,7 @@ fn decode_raster(
                 .convert_u8(&ctx.decoded.data, &mut output_buf)?;
 
             Some(ImageData::Rgb(RgbData {
-                data: output_buf,
+                data: Arc::new(output_buf),
                 width: ctx.width,
                 height,
                 interpolate: obj.interpolate,
@@ -1308,14 +1306,15 @@ fn decode_raster(
                     .unwrap_or(data)
             };
 
+            let buf = Arc::make_mut(&mut rgb_data.data);
             match transfer_function {
                 ActiveTransferFunction::Single(s) => {
-                    for data in &mut rgb_data.data {
+                    for data in buf {
                         *data = apply_single(*data, s);
                     }
                 }
                 ActiveTransferFunction::Four(f) => {
-                    for data in rgb_data.data.chunks_exact_mut(3) {
+                    for data in buf.chunks_exact_mut(3) {
                         data[0] = apply_single(data[0], &f[0]);
                         data[1] = apply_single(data[1], &f[1]);
                         data[2] = apply_single(data[2], &f[2]);
@@ -1567,7 +1566,7 @@ fn resolve_alpha(
             fix_image_length(&mut data, width, height, 0, &ColorSpace::device_gray())?;
 
             Some(LumaData {
-                data,
+                data: Arc::new(data),
                 width,
                 height: *height,
                 interpolate: obj.interpolate,
@@ -1590,8 +1589,8 @@ fn resolve_alpha(
 
         // TODO: Make this less ugly.
         let raw_data = match image_data {
-            Some(ImageData::Luma(d)) => &d.data,
-            Some(ImageData::Rgb(d)) if rgb_moved => &d.data,
+            Some(ImageData::Luma(d)) => d.data.as_slice(),
+            Some(ImageData::Rgb(d)) if rgb_moved => d.data.as_slice(),
             _ => decoded.data.as_ref(),
         };
 
@@ -1612,7 +1611,7 @@ fn resolve_alpha(
         fix_image_length(&mut mask_data, width, height, 0, &ColorSpace::device_gray())?;
 
         Some(LumaData {
-            data: mask_data,
+            data: Arc::new(mask_data),
             width,
             height: *height,
             interpolate: obj.interpolate,
@@ -1652,7 +1651,7 @@ fn resolve_matte(
 fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
     match image {
         ImageData::Rgb(rgb) => {
-            for (pixel, &a) in rgb.data.chunks_exact_mut(3).zip(alpha.iter()) {
+            for (pixel, &a) in Arc::make_mut(&mut rgb.data).chunks_exact_mut(3).zip(alpha.iter()) {
                 if a == 0 {
                     continue;
                 }
@@ -1665,7 +1664,7 @@ fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
         }
         ImageData::Luma(luma) => {
             let m = matte_rgb[0] as f32;
-            for (c, &a) in luma.data.iter_mut().zip(alpha.iter()) {
+            for (c, &a) in Arc::make_mut(&mut luma.data).iter_mut().zip(alpha.iter()) {
                 if a == 0 {
                     continue;
                 }
@@ -1693,7 +1692,7 @@ fn get_rgb_data(
     cs.convert_f32(decoded, &mut output, false);
 
     Some(RgbData {
-        data: output,
+        data: Arc::new(output),
         width,
         height,
         interpolate,
@@ -1895,7 +1894,7 @@ fn rgb_via_lookup(
     }
 
     Some(RgbData {
-        data,
+        data: Arc::new(data),
         width,
         height,
         interpolate,

@@ -1281,3 +1281,121 @@ mod icc_profile_cache {
         }
     }
 }
+
+/// mPDF patch: `SharedInterpreterCache` shares decoded image buffers zero-copy across
+/// worker threads, preview/final passes and zoom scales.
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn shared_interpreter_cache_shares_image_decode_across_threads_and_preview_final() {
+    use craft_pdf::interpret::{
+        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, Paint, PathDrawMode, SharedInterpreterCache, SoftMask,
+        TransformExt, font::Glyph,
+    };
+    use kurbo::{Affine, BezPath, Rect};
+
+    let (w, h) = (16usize, 16usize);
+    let mut raw_rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            raw_rgb.push(((x * 16) & 0xff) as u8);
+            raw_rgb.push(((y * 16) & 0xff) as u8);
+            raw_rgb.push(180);
+        }
+    }
+    let hex_img = hex(&raw_rgb);
+    let content = "q 64 0 0 64 0 0 cm /Im0 Do Q";
+    let pdf_bytes = format!(
+        "%PDF-1.7\n\
+         1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+         2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+         3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 64 64] /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >> endobj\n\
+         4 0 obj << /Length {} >> stream\n{content}\nendstream endobj\n\
+         5 0 obj << /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length {} >> stream\n{hex_img}>\nendstream endobj\n\
+         trailer << /Root 1 0 R >>\n%%EOF\n",
+        content.len(),
+        hex_img.len() + 1,
+    )
+    .into_bytes();
+
+    let pdf = Arc::new(open_slice(&pdf_bytes, None).unwrap());
+    let shared = SharedInterpreterCache::new();
+
+    // Render preview first, then final at a different zoom on another thread, sharing `shared`.
+    let preview_settings = InterpreterSettings { preview: true, ..Default::default() };
+    let preview_cache = RenderCache::with_shared(&shared);
+    let preview_out = raster::render(
+        &pdf.pages()[0],
+        &preview_cache,
+        &preview_settings,
+        &Options { scale: [1.0, 1.0], background: [255; 4], ..Default::default() },
+    )
+    .unwrap();
+    assert!(preview_out.diagnostics.is_empty());
+    assert_eq!(shared.decoded_image_decodes(), 1);
+
+    let pdf_bg = pdf.clone();
+    let shared_bg = shared.clone();
+    let final_out = std::thread::spawn(move || {
+        let final_cache = RenderCache::with_shared(&shared_bg);
+        raster::render(
+            &pdf_bg.pages()[0],
+            &final_cache,
+            &InterpreterSettings::default(),
+            &Options { scale: [2.0, 2.0], background: [255; 4], ..Default::default() },
+        )
+        .unwrap()
+    })
+    .join()
+    .unwrap();
+    assert!(final_out.diagnostics.is_empty());
+    assert_eq!(shared.decoded_image_decodes(), 1, "preview and cross-thread final at 2x must reuse one decode");
+
+    // Pixels must match an isolated fresh render exactly.
+    let baseline = raster::render(
+        &pdf.pages()[0],
+        &RenderCache::new(),
+        &InterpreterSettings::default(),
+        &Options { scale: [2.0, 2.0], background: [255; 4], ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(final_out.bytes(), baseline.bytes());
+
+    // Direct Device check: two interpreters sharing `shared` receive the exact same Arc allocation.
+    #[derive(Default)]
+    struct Capture(Vec<Arc<Vec<u8>>>);
+    impl<'a> Device<'a> for Capture {
+        fn set_soft_mask(&mut self, _: Option<SoftMask<'a>>) {}
+        fn set_blend_mode(&mut self, _: BlendMode) {}
+        fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {}
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+        fn draw_glyph(&mut self, _: &Glyph<'a>, _: Affine, _: Affine, _: &Paint<'a>, _: &GlyphDrawMode) {}
+        fn draw_image(&mut self, image: Image<'a, '_>, _: Affine) {
+            if let Image::Raster(r) = image {
+                r.with_rgba(
+                    |rgb, _| {
+                        if let craft_pdf::interpret::ImageData::Rgb(d) = rgb {
+                            self.0.push(d.data);
+                        }
+                    },
+                    None,
+                );
+            }
+        }
+        fn pop_clip_path(&mut self) {}
+        fn pop_transparency_group(&mut self) {}
+    }
+
+    let page = &pdf.pages()[0];
+    let initial = page.initial_transform(true).to_kurbo();
+    let c1 = InterpreterCache::with_shared(&shared);
+    let c2 = InterpreterCache::with_shared(&shared);
+    let mut cap = Capture::default();
+    let mut ctx1 = Context::new(initial, Rect::new(0.0, 0.0, 64.0, 64.0), &c1, page.xref(), InterpreterSettings::default());
+    craft_pdf::interpret_page(page, &mut ctx1, &mut cap).unwrap();
+    let mut ctx2 = Context::new(initial, Rect::new(0.0, 0.0, 64.0, 64.0), &c2, page.xref(), InterpreterSettings::default());
+    craft_pdf::interpret_page(page, &mut ctx2, &mut cap).unwrap();
+    assert_eq!(cap.0.len(), 2);
+    assert!(Arc::ptr_eq(&cap.0[0], &cap.0[1]), "cached RGB buffer must be shared zero-copy");
+    assert_eq!(shared.decoded_image_decodes(), 1);
+}

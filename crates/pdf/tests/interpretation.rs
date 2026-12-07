@@ -379,7 +379,7 @@ mod image_limits {
                 r.with_rgba(
                     |img, alpha| {
                         if let ImageData::Rgb(d) = img {
-                            rgb = Some((d.data, alpha.map(|a| a.data)));
+                            rgb = Some(((*d.data).clone(), alpha.map(|a| (*a.data).clone())));
                         }
                     },
                     None,

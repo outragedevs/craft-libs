@@ -87,7 +87,7 @@ impl Device<'_> for ImageExtractor {
                             ImageBuffer::from_raw(
                                 stencil.width,
                                 stencil.height,
-                                stencil.data.clone(),
+                                (*stencil.data).clone(),
                             )
                             .unwrap(),
                         ));
@@ -100,7 +100,7 @@ impl Device<'_> for ImageExtractor {
                 r.with_rgba(
                     |image, alpha| {
                         let (rgb_data, width, height) = match image {
-                            ImageData::Rgb(rgb) => (rgb.data, rgb.width, rgb.height),
+                            ImageData::Rgb(rgb) => ((*rgb.data).clone(), rgb.width, rgb.height),
                             ImageData::Luma(luma) => {
                                 let rgb = luma
                                     .data
@@ -117,7 +117,7 @@ impl Device<'_> for ImageExtractor {
                             if alpha.width == width && alpha.height == height {
                                 let interleaved = rgb_data
                                     .chunks(3)
-                                    .zip(alpha.data)
+                                    .zip(alpha.data.iter().copied())
                                     .flat_map(|(rgb, a)| [rgb[0], rgb[1], rgb[2], a])
                                     .collect::<Vec<u8>>();
 
