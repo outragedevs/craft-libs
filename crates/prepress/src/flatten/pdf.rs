@@ -792,15 +792,15 @@ impl<'s, 'a> Reader<'s, 'a> {
         if matches!(im.space, InkSpace::Cmyk { converted: true }) {
             self.shared.report.converted_images += 1;
         }
-        let smask = im.alpha.map(|a| {
+        let smask: Option<Arc<[u8]>> = im.alpha.and_then(|a| {
             if (a.width as usize, a.height as usize) == (w, h) {
-                a.data
+                (!a.data.iter().all(|v| *v == 255)).then(|| Arc::from(a.data.as_slice()))
             } else {
                 self.shared.report.resampled_masks += 1;
-                shade::resample(&a.data, (a.width as usize, a.height as usize), (w, h))
+                let resampled = shade::resample(&a.data, (a.width as usize, a.height as usize), (w, h));
+                (!resampled.iter().all(|v| *v == 255)).then(|| Arc::from(resampled))
             }
         });
-        let smask = smask.filter(|a| !a.iter().all(|v| *v == 255)).map(Arc::from);
         let (sx, sy) = im.scale_factors;
         let transform = transform * Affine::scale_non_uniform(w as f64 * f64::from(sx), h as f64 * f64::from(sy));
         let (op, _, _) = self.overprint;
@@ -862,7 +862,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                         size,
                         samples: samples.into(),
                         transform: unit,
-                        smask: Some(luma.data.into()),
+                        smask: Some(Arc::from(luma.data.as_slice())),
                         overprint,
                         jpeg: None,
                     }),
@@ -876,7 +876,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                     size,
                     samples: vec![0; w * h].into(),
                     transform: unit,
-                    smask: Some(luma.data.into()),
+                    smask: Some(Arc::from(luma.data.as_slice())),
                     overprint: Overprint::default(),
                     jpeg: None,
                 };
