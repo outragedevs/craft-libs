@@ -477,11 +477,22 @@ pub(crate) fn draw_image_xobject<'a, 'b>(
         device.knockout_image(&RasterImage(x_object.clone()), transform);
     }
 
-    device.push_transparency_group(
-        context.get().graphics_state.non_stroke_alpha,
-        std::mem::take(&mut soft_mask),
-        blend_mode,
-    );
+    // mPDF patch: an image drawn at full opacity with no graphics-state soft mask, Normal
+    // blending and outside a knockout group needs no transparency group layer of its own.
+    // Skipping the no-op layer avoids allocating a full-canvas vello_cpu blend buffer and an extra
+    // SrcOver composite pass per image draw.
+    let fill_alpha = context.get().graphics_state.non_stroke_alpha;
+    let needs_group = !(fill_alpha >= 1.0)
+        || soft_mask.is_some()
+        || blend_mode != BlendMode::Normal
+        || device.in_knockout_group();
+    if needs_group {
+        device.push_transparency_group(
+            fill_alpha,
+            std::mem::take(&mut soft_mask),
+            blend_mode,
+        );
+    }
 
     device.set_soft_mask(None);
     device.set_blend_mode(BlendMode::default());
@@ -491,7 +502,6 @@ pub(crate) fn draw_image_xobject<'a, 'b>(
     // paint (the fill color) must not carry it again: at `ca 0.5` a mask was drawn at a
     // quarter of its opacity (#2975). The alpha is put back below: `restore_state` doesn't
     // when the saved-state bound skipped the save.
-    let fill_alpha = context.get().graphics_state.non_stroke_alpha;
     context.get_mut().graphics_state.non_stroke_alpha = 1.0;
 
     let image = if x_object.is_mask {
@@ -508,7 +518,9 @@ pub(crate) fn draw_image_xobject<'a, 'b>(
     };
 
     device.draw_image(image, transform);
-    device.pop_transparency_group();
+    if needs_group {
+        device.pop_transparency_group();
+    }
 
     context.get_mut().graphics_state.non_stroke_alpha = fill_alpha;
     context.restore_state(device);
