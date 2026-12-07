@@ -1784,7 +1784,11 @@ impl Renderer {
         // from a failed area shrink) outside Type 3 glyphs, crop to the visible source rectangle
         // before expanding to RGBA so a 512x512 tile of a 300 DPI scan does not allocate 35 MiB.
         if (!needs_resize || area) && !self.in_type3_glyph {
-            let Some(rect) = visible_raster_rect(cur_transform, (source_width, source_height), canvas)
+            let base_transform = match snapped {
+                Some((w, h, draw)) if (source_width, source_height) == (w, h) => draw,
+                _ => cur_transform,
+            };
+            let Some(rect) = visible_raster_rect(base_transform, (source_width, source_height), canvas)
             else {
                 return;
             };
@@ -1803,7 +1807,7 @@ impl Renderer {
                 may_have_transparency,
             );
             let draw_transform =
-                cur_transform * Affine::translate((f64::from(rect.0), f64::from(rect.1)));
+                base_transform * Affine::translate((f64::from(rect.0), f64::from(rect.1)));
             self.draw_pixmap(Arc::new(pixmap), quality, draw_transform);
             return;
         }
@@ -2075,7 +2079,11 @@ impl Renderer {
         // Fast path 2: zoomed-in or 1:1 stencil (or fallback from failed area shrink), cropped to
         // the visible source rectangle.
         if (!needs_resize || area) && !self.in_type3_glyph {
-            let Some(rect) = visible_raster_rect(cur_transform, (source_width, source_height), canvas)
+            let base_transform = match snapped {
+                Some((w, h, draw)) if (source_width, source_height) == (w, h) => draw,
+                _ => cur_transform,
+            };
+            let Some(rect) = visible_raster_rect(base_transform, (source_width, source_height), canvas)
             else {
                 return;
             };
@@ -2093,7 +2101,7 @@ impl Renderer {
                 true,
             );
             let draw_transform =
-                cur_transform * Affine::translate((f64::from(rect.0), f64::from(rect.1)));
+                base_transform * Affine::translate((f64::from(rect.0), f64::from(rect.1)));
             self.draw_pixmap(Arc::new(pixmap), quality, draw_transform);
             return;
         }
