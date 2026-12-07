@@ -1407,3 +1407,122 @@ fn shared_interpreter_cache_shares_image_decode_across_threads_and_preview_final
     assert!(Arc::ptr_eq(&cap.0[0], &cap.0[1]), "cached RGB buffer must be shared zero-copy");
     assert_eq!(shared.decoded_image_decodes(), 1);
 }
+
+/// mPDF patch: cancellation flipped during page interpretation must skip `vello_cpu::render_to_buffer`
+/// so obsolete zoom/scroll frames leave the target buffer untouched instead of rasterizing.
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn cancelled_render_skips_vello_rasterization() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // An image with truncated FlateDecode bytes emits `ImageDecodeFailure` during `interpret_page`,
+    // letting the warning sink cancel the render mid-interpretation before `render_to_buffer`.
+    let content = "q 20 0 0 20 0 0 cm /Bad Do Q";
+    let pdf_bytes = format!(
+        "%PDF-1.7\n\
+         1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+         2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+         3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R /Resources << /XObject << /Bad 5 0 R >> >> >> endobj\n\
+         4 0 obj << /Length {} >> stream\n{content}\nendstream endobj\n\
+         5 0 obj << /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length 2 >> stream\nXX\nendstream endobj\n\
+         trailer << /Root 1 0 R >>\n%%EOF\n",
+        content.len(),
+    )
+    .into_bytes();
+
+    let pdf = open_slice(&pdf_bytes, None).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_sink = cancelled.clone();
+    let settings = InterpreterSettings {
+        cancelled: Some(cancelled.clone()),
+        warning_sink: Arc::new(move |_| {
+            cancel_sink.store(true, Ordering::Release);
+        }),
+        ..Default::default()
+    };
+
+    let mut buffer = vec![0xA5u8; 20 * 20 * 4];
+    let err =
+        raster::render_into(&pdf.pages()[0], &RenderCache::new(), &settings, &Options { background: [255; 4], ..Default::default() }, &mut buffer)
+            .unwrap_err();
+    assert_eq!(err, raster::Error::Cancelled);
+    assert!(cancelled.load(Ordering::Acquire), "warning sink must have fired during interpret_page");
+    assert!(buffer.iter().all(|&b| b == 0xA5), "buffer must stay untouched when cancelled before vello_cpu::render_to_buffer");
+}
+
+/// mPDF patch: plain images at full opacity, Normal blending, no graphics-state soft mask and
+/// outside a knockout group skip the redundant transparency group wrapper while preserving
+/// grouping whenever alpha < 1, blend != Normal, soft mask, or knockout applies.
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn plain_image_elides_noop_transparency_group_but_keeps_needed_groups() {
+    use craft_pdf::interpret::{
+        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, Paint, PathDrawMode, SoftMask, TransformExt, font::Glyph,
+    };
+    use kurbo::{Affine, BezPath, Rect};
+
+    #[derive(Default)]
+    struct GroupCounter {
+        pushed: usize,
+        popped: usize,
+        images: usize,
+    }
+    impl<'a> Device<'a> for GroupCounter {
+        fn set_soft_mask(&mut self, _: Option<SoftMask<'a>>) {}
+        fn set_blend_mode(&mut self, _: BlendMode) {}
+        fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {}
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {
+            self.pushed += 1;
+        }
+        fn draw_glyph(&mut self, _: &Glyph<'a>, _: Affine, _: Affine, _: &Paint<'a>, _: &GlyphDrawMode) {}
+        fn draw_image(&mut self, _: Image<'a, '_>, _: Affine) {
+            self.images += 1;
+        }
+        fn pop_clip_path(&mut self) {}
+        fn pop_transparency_group(&mut self) {
+            self.popped += 1;
+        }
+    }
+
+    let count_groups = |content: &str| {
+        let pdf_bytes = format!(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R\n\
+               /Resources << /XObject << /Im 5 0 R >> /ExtGState << /Half << /ca 0.5 >> /Mul << /BM /Multiply >> >> >> >> endobj\n\
+             4 0 obj << /Length {} >> stream\n{content}\nendstream endobj\n\
+             5 0 obj << /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 7 >> stream\n0080FF>\nendstream endobj\n\
+             trailer << /Root 1 0 R >>\n%%EOF\n",
+            content.len(),
+        )
+        .into_bytes();
+        let pdf = open_slice(&pdf_bytes, None).unwrap();
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut ctx = Context::new(
+            page.initial_transform(true).to_kurbo(),
+            Rect::new(0.0, 0.0, 20.0, 20.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let mut dev = GroupCounter::default();
+        craft_pdf::interpret_page(page, &mut ctx, &mut dev).unwrap();
+        assert_eq!(dev.pushed, dev.popped, "group push/pop must stay balanced");
+        assert_eq!(dev.images, 1);
+        (dev.pushed, render(&pdf_bytes))
+    };
+
+    let (plain_groups, plain_px) = count_groups("q 20 0 0 20 0 0 cm /Im Do Q");
+    assert_eq!(plain_groups, 0, "plain image must not push a no-op transparency group");
+    assert_eq!(pixel(&plain_px, 10, 10), [0, 128, 255, 255]);
+
+    let (half_groups, half_px) = count_groups("q /Half gs 20 0 0 20 0 0 cm /Im Do Q");
+    assert_eq!(half_groups, 1, "translucent image must keep its transparency group");
+    assert_eq!(pixel(&half_px, 10, 10)[0], 128, "half-opaque blue over white blends to ~128 R");
+
+    let (mul_groups, _) = count_groups("q /Mul gs 20 0 0 20 0 0 cm /Im Do Q");
+    assert_eq!(mul_groups, 1, "non-Normal blend mode image must keep its transparency group");
+}

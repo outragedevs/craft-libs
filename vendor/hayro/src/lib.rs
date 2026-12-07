@@ -251,6 +251,16 @@ pub fn render_into<'a>(
     if expected != Some(buffer.len()) {
         return;
     }
+    // mPDF patch: skip setup and fine rasterization when the caller already cancelled the render.
+    let is_cancelled = || {
+        interpreter_settings
+            .cancelled
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    if is_cancelled() {
+        return;
+    }
     let mut state = Context::new(
         initial_transform,
         Rect::new(0.0, 0.0, pix_width as f64, pix_height as f64),
@@ -310,6 +320,11 @@ pub fn render_into<'a>(
     }
 
     interpret_page(page, &mut state, &mut device);
+    // mPDF patch: if interpretation stopped on cancellation, skip popping layers and
+    // `vello_cpu::render_to_buffer` so obsolete zoom/scroll frames do not burn CPU rasterizing.
+    if is_cancelled() {
+        return;
+    }
     // PdfCraft patch (31): what the rasterizer left out once its coverage was full (a page that
     // paints the same content millions of times over) is content left out, said as such.
     if device.ctx.coverage_full() {
