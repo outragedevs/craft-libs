@@ -1333,20 +1333,28 @@ fn shared_interpreter_cache_shares_image_decode_across_threads_and_preview_final
     assert!(preview_out.diagnostics.is_empty());
     assert_eq!(shared.decoded_image_decodes(), 1);
 
-    let pdf_bg = pdf.clone();
-    let shared_bg = shared.clone();
-    let final_out = std::thread::spawn(move || {
-        let final_cache = RenderCache::with_shared(&shared_bg);
-        raster::render(
-            &pdf_bg.pages()[0],
-            &final_cache,
-            &InterpreterSettings::default(),
-            &Options { scale: [2.0, 2.0], background: [255; 4], ..Default::default() },
-        )
-        .unwrap()
-    })
-    .join()
-    .unwrap();
+    let final_out = {
+        let pdf_bg = pdf.clone();
+        let shared_bg = shared.clone();
+        let render_final = move || {
+            let final_cache = RenderCache::with_shared(&shared_bg);
+            raster::render(
+                &pdf_bg.pages()[0],
+                &final_cache,
+                &InterpreterSettings::default(),
+                &Options { scale: [2.0, 2.0], background: [255; 4], ..Default::default() },
+            )
+            .unwrap()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::thread::spawn(render_final).join().unwrap()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            render_final()
+        }
+    };
     assert!(final_out.diagnostics.is_empty());
     assert_eq!(shared.decoded_image_decodes(), 1, "preview and cross-thread final at 2x must reuse one decode");
 
