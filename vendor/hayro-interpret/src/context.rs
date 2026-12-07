@@ -5,7 +5,7 @@ use crate::font::{Font, StandardFont};
 use crate::interpret::state::{ClipType, State, TextStateFont};
 use crate::ocg::OcgState;
 use crate::util::{BezPathExt, Float64Ext};
-use crate::{ClipPath, Device, FillRule, InterpreterSettings, InterpreterWarning, StrokeProps};
+use crate::{ClipPath, Device, FillRule, InterpreterSettings, StrokeProps};
 use hayro_syntax::content::ops::Transform;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Name;
@@ -159,6 +159,40 @@ pub(crate) fn take_nested_paint(depth: u32) -> bool {
     })
 }
 
+/// Thread-safe caches (decoded images, ICC profiles, indexed palettes and shared PDF objects)
+/// that can be shared across multiple worker threads rendering the same document.
+#[derive(Clone)]
+pub struct SharedInterpreterCache {
+    pub(crate) object_cache: Cache,
+    pub(crate) decoded_cache: DecodedImageCache,
+}
+
+impl Default for SharedInterpreterCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedInterpreterCache {
+    /// Create a new empty shared interpreter cache.
+    pub fn new() -> Self {
+        Self {
+            object_cache: Cache::new(),
+            decoded_cache: DecodedImageCache::new(),
+        }
+    }
+
+    /// How many keyed image decodes ran through this shared cache (its misses).
+    pub fn decoded_image_decodes(&self) -> usize {
+        self.decoded_cache.decodes()
+    }
+
+    /// How many of [`Self::decoded_image_decodes`] were of soft masks and `/Mask` images.
+    pub fn decoded_mask_decodes(&self) -> usize {
+        self.decoded_cache.mask_decodes()
+    }
+}
+
 /// A cache used by the interpreter.
 ///
 /// Ideally, such a cache should be constructed once per PDF and then reused across
@@ -201,6 +235,17 @@ impl<'a> InterpreterCache<'a> {
             font_cache: Rc::new(RefCell::new(HashMap::new())),
             object_cache: Cache::new(),
             decoded_cache: DecodedImageCache::new(),
+            type3_procs: Rc::default(),
+        }
+    }
+
+    /// Create an interpreter cache that shares decoded images and parsed object caches with
+    /// other worker threads via `shared`, while keeping thread-local font caches private.
+    pub fn with_shared(shared: &SharedInterpreterCache) -> Self {
+        Self {
+            font_cache: Rc::new(RefCell::new(HashMap::new())),
+            object_cache: shared.object_cache.clone(),
+            decoded_cache: shared.decoded_cache.clone(),
             type3_procs: Rc::default(),
         }
     }

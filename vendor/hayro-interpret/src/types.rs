@@ -6,6 +6,7 @@ use crate::x_object::ImageXObject;
 use hayro_syntax::object::Stream;
 use kurbo::{BezPath, Cap, Join};
 use smallvec::{SmallVec, smallvec};
+use std::sync::Arc;
 
 /// A clip path.
 #[derive(Debug, Clone)]
@@ -188,7 +189,7 @@ impl CacheKey for Image<'_, '_> {
 #[derive(Clone)]
 pub struct RgbData {
     /// The actual data. It is guaranteed to have the length width * height * 3.
-    pub data: Vec<u8>,
+    pub data: Arc<Vec<u8>>,
     /// The width.
     pub width: u32,
     /// The height.
@@ -214,7 +215,7 @@ pub struct RgbData {
 #[derive(Clone)]
 pub struct LumaData {
     /// The actual data. It is guaranteed to have the length width * height.
-    pub data: Vec<u8>,
+    pub data: Arc<Vec<u8>>,
     /// The width.
     pub width: u32,
     /// The height.
