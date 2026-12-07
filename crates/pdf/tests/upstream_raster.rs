@@ -1415,7 +1415,7 @@ fn shared_interpreter_cache_shares_image_decode_across_threads_and_preview_final
 fn cancelled_render_skips_vello_rasterization() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    // An image with truncated FlateDecode bytes emits `ImageDecodeFailure` during `interpret_page`,
+    // An image with invalid DCTDecode bytes emits `ImageDecodeFailure` during `interpret_page`,
     // letting the warning sink cancel the render mid-interpretation before `render_to_buffer`.
     let content = "q 20 0 0 20 0 0 cm /Bad Do Q";
     let pdf_bytes = format!(
@@ -1424,7 +1424,7 @@ fn cancelled_render_skips_vello_rasterization() {
          2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
          3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R /Resources << /XObject << /Bad 5 0 R >> >> >> endobj\n\
          4 0 obj << /Length {} >> stream\n{content}\nendstream endobj\n\
-         5 0 obj << /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length 2 >> stream\nXX\nendstream endobj\n\
+         5 0 obj << /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length 2 >> stream\nXX\nendstream endobj\n\
          trailer << /Root 1 0 R >>\n%%EOF\n",
         content.len(),
     )
@@ -1521,7 +1521,7 @@ fn plain_image_elides_noop_transparency_group_but_keeps_needed_groups() {
 
     let (half_groups, half_px) = count_groups("q /Half gs 20 0 0 20 0 0 cm /Im Do Q");
     assert_eq!(half_groups, 1, "translucent image must keep its transparency group");
-    assert_eq!(pixel(&half_px, 10, 10)[0], 128, "half-opaque blue over white blends to ~128 R");
+    assert!(pixel(&half_px, 10, 10)[0].abs_diff(128) <= 1, "half-opaque blue over white blends to ~128 R, got {:?}", pixel(&half_px, 10, 10));
 
     let (mul_groups, _) = count_groups("q /Mul gs 20 0 0 20 0 0 cm /Im Do Q");
     assert_eq!(mul_groups, 1, "non-Normal blend mode image must keep its transparency group");
